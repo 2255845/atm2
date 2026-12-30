@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import files
-from .orchestrator import Orchestrator
+from .orchestrator import Orchestrator, attempt_id
 from .store import MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, AtmError, Store
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "atm.db"
@@ -53,7 +53,12 @@ def _parser():
         "--out", metavar="ПАПКА", help="выгрузить задание и файлы в новую папку"
     )
 
+    def attempt_option(sub):
+        sub.add_argument("--attempt", required=True, metavar="N.M",
+                         help="попытка, к которой относится ответ: строка «Попытка» в задании")
+
     sub = command("result", "записать результат; ревью Codex создаётся само")
+    attempt_option(sub)
     text_options(sub, "итог работы")
     sub.add_argument("--source", metavar="ПАПКА", help="папка с подготовленными файлами")
     sub.add_argument("--file", action="append", default=[], metavar="ПУТЬ", help="файл результата, можно повторять")
@@ -61,6 +66,7 @@ def _parser():
     sub.add_argument("--allow-missing", action="store_true", help="разрешить не повторять файлы прошлого круга")
 
     sub = command("review", "записать вердикт Codex; он возвращается в задачу сам")
+    attempt_option(sub)
     sub.add_argument("--verdict", required=True,
                      help="APPROVED, APPROVED_WITH_NOTES, CHANGES_REQUIRED или REJECTED")
     text_options(sub, "замечания и доказательства")
@@ -100,6 +106,8 @@ def _print_list(store):
         "SELECT c.reason, max(t.id) AS id, min(t.title) AS title FROM cycles c JOIN tasks t ON t.cycle_id = c.id"
         " WHERE c.state = 'needs_owner_decision' GROUP BY c.id"
     ).fetchall()
+    for row in files.unfinished(store):
+        print(f"Не завершена запись или откат в {row['project']}: выполните rollback {row['task_id']}")
     for row in stopped:
         print(f"needs_owner_decision: задача {row['id']} «{row['title']}» — {row['reason']}")
 
@@ -110,6 +118,7 @@ def _print_task(store, task_id):
     for name in ("id", "title", "description", "role", "status", "pause_reason", "result", "review_verdict",
                  "cycle_count", "created_at", "updated_at"):
         print(f"{name}: {task[name] if task[name] is not None else '-'}")
+    print(f"попытка: {attempt_id(task) or '-'}")
     print(f"цикл: {cycle['state']}{' — ' + cycle['reason'] if cycle['reason'] else ''}")
     print("задачи цикла: " + ", ".join(
         f"{row['id']} ({row['role'] or '-'}, {row['status']})" for row in store.tasks(cycle["id"])))
@@ -162,14 +171,15 @@ def _run(args):
                       f"затем resume {args.id} и dispatch {args.id}.")
                 return PAUSED_BY_QUOTA
             print(brief, end="")
-            print(f"--- Задача {args.id} запущена (running)."
+            print(f"--- Задача {args.id} запущена (running), попытка {attempt_id(store.task(args.id))}."
                   + (f" Задание и файлы: {Path(args.out).resolve()}" if args.out else ""))
         elif name == "result":
-            review_id = atm.result(args.id, _text(args), args.source, args.file, args.failed, args.allow_missing)
+            review_id = atm.result(args.id, args.attempt, _text(args), args.source, args.file, args.failed,
+                                   args.allow_missing)
             print(f"Результат задачи {args.id} записан." + (f" Codex поставлено ревью {review_id}." if review_id else ""))
             _print_cycle(store, args.id)
         elif name == "review":
-            next_id = atm.review(args.id, args.verdict, _text(args))
+            next_id = atm.review(args.id, args.attempt, args.verdict, _text(args))
             print("Вердикт записан и возвращён в задачу." + (f" Claude поставлено исправление {next_id}." if next_id else ""))
             _print_cycle(store, args.id)
         elif name == "apply":

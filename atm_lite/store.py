@@ -12,7 +12,7 @@ class AtmError(Exception):
 
 
 APPLICATION_ID = 0x41544D4C  # "ATML"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_ROUNDS = 3
 
 ROLES = ("claude", "codex")
@@ -65,6 +65,7 @@ CREATE TABLE tasks (
     cycle_count INTEGER NOT NULL CHECK (cycle_count BETWEEN 1 AND {MAX_ROUNDS}),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
     UNIQUE (cycle_id, kind, cycle_count),
     CHECK ((status = 'paused') = (pause_reason IS NOT NULL)),
     CHECK (status <> 'completed' OR result IS NOT NULL),
@@ -99,7 +100,8 @@ CREATE TABLE applies (
     state TEXT NOT NULL CHECK (state IN ('prepared', 'applied', 'rolled_back')),
     owner_decision TEXT,
     created_dirs TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    rollback_started_at TEXT
 );
 CREATE TABLE apply_files (
     apply_id INTEGER NOT NULL REFERENCES applies (id),
@@ -116,6 +118,15 @@ BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END;
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events
 BEGIN SELECT RAISE(ABORT, 'event log is append-only'); END;
 """
+
+# Базы первой версии: номер попытки восстанавливается по числу запусков в журнале.
+MIGRATION_1_TO_2 = (
+    "ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+    "UPDATE tasks SET attempt ="
+    " (SELECT count(*) FROM events WHERE task_id = tasks.id AND type = 'status' AND to_status = 'running')",
+    "ALTER TABLE applies ADD COLUMN rollback_started_at TEXT",
+    "PRAGMA user_version = 2",
+)
 
 
 def now():
@@ -146,6 +157,10 @@ class Store:
             app_id = self.db.execute("PRAGMA application_id").fetchone()[0]
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if (app_id, version) == (APPLICATION_ID, SCHEMA_VERSION):
+                return
+            if (app_id, version) == (APPLICATION_ID, 1):
+                for statement in MIGRATION_1_TO_2:
+                    self.db.execute(statement)
                 return
             if app_id or version or self.db.execute("SELECT 1 FROM sqlite_master").fetchone():
                 raise AtmError(f"{self.path} не является базой ATM-Lite версии {SCHEMA_VERSION}.")

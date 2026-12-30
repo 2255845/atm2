@@ -11,7 +11,7 @@ from unittest import mock
 
 from atm_lite import files
 from atm_lite.cli import main
-from atm_lite.orchestrator import Orchestrator
+from atm_lite.orchestrator import Orchestrator, attempt_id
 from atm_lite.store import TRANSITIONS, AtmError, Store
 
 
@@ -45,6 +45,17 @@ class Case(unittest.TestCase):
         self.atm.dispatch(task_id)
         return task_id
 
+    def result(self, task_id, *args, **options):
+        """Ответ текущей попытки."""
+        return self.atm.result(task_id, attempt_id(self.store.task(task_id)), *args, **options)
+
+    def review(self, task_id, *args):
+        task = self.store.task(task_id)
+        review = self.store.db.execute(
+            "SELECT * FROM tasks WHERE cycle_id = ? AND kind = 'review' AND cycle_count = ?",
+            (task["cycle_id"], task["cycle_count"])).fetchone()
+        return self.atm.review(task_id, review and attempt_id(review), *args)
+
     def approved(self, contents, verdict="APPROVED"):
         """Одобренная задача с файлами."""
         for path, text in contents.items():
@@ -52,9 +63,9 @@ class Case(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
         task_id = self.running(project=self.project)
-        review_id = self.atm.result(task_id, "готово", self.source, list(contents))
+        review_id = self.result(task_id, "готово", self.source, list(contents))
         self.atm.dispatch(review_id)
-        self.atm.review(review_id, verdict, "замечания")
+        self.review(review_id, verdict, "замечания")
         return task_id
 
     def tree(self):
@@ -124,6 +135,21 @@ class Tasks(Case):
             Store(text)
 
 
+    def test_first_version_database_is_upgraded(self):
+        task_id = self.running()
+        self.atm.pause(task_id)
+        self.atm.resume(task_id)
+        self.atm.dispatch(task_id)
+        for sql in ("ALTER TABLE tasks DROP COLUMN attempt", "ALTER TABLE applies DROP COLUMN rollback_started_at",
+                    "PRAGMA user_version = 1"):
+            self.store.db.execute(sql)
+        with Store(self.db) as store:
+            self.assertEqual(attempt_id(store.task(task_id)), f"{task_id}.2")
+            self.assertEqual(files.unfinished(store), [])
+        with Store(self.db) as store:
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
+
+
 class Quota(Case):
     def test_only_available_starts(self):
         reasons = {None: "WAITING_FOR_QUOTA_POLICY", "unknown": "WAITING_FOR_QUOTA_POLICY",
@@ -146,7 +172,7 @@ class Quota(Case):
 
     def test_quota_blocks_review_too(self):
         task_id = self.running()
-        review_id = self.atm.result(task_id, "готово")
+        review_id = self.result(task_id, "готово")
         self.atm.set_quota("codex", "confirmed_exhausted")
         self.assertIsNone(self.atm.dispatch(review_id))
         self.assertEqual(self.status(review_id), "paused")
@@ -156,7 +182,7 @@ class Exchange(Case):
     def test_result_and_verdict_move_automatically(self):
         (self.source / "a.txt").write_text("один", encoding="utf-8")
         task_id = self.running()
-        review_id = self.atm.result(task_id, "РЕЗУЛЬТАТ-1", self.source, ["a.txt"])
+        review_id = self.result(task_id, "РЕЗУЛЬТАТ-1", self.source, ["a.txt"])
         review = self.store.task(review_id)
         self.assertEqual((review["role"], review["status"], review["cycle_count"]), ("codex", "queued", 1))
         out = self.root / "out"
@@ -164,22 +190,22 @@ class Exchange(Case):
         self.assertIn("РЕЗУЛЬТАТ-1", brief)
         self.assertEqual((out / "files" / "a.txt").read_text(encoding="utf-8"), "один")
         self.assertEqual((out / "brief.md").read_text(encoding="utf-8"), brief)
-        next_id = self.atm.review(task_id, "changes_required", "ЗАМЕЧАНИЕ-1")  # по номеру задачи Claude
+        next_id = self.review(task_id, "changes_required", "ЗАМЕЧАНИЕ-1")  # по номеру задачи Claude
         self.assertEqual(self.store.task(task_id)["review_verdict"], "CHANGES REQUIRED")
         fix = self.store.task(next_id)
         self.assertEqual((fix["role"], fix["status"], fix["cycle_count"]), ("claude", "queued", 2))
         self.assertIn("ЗАМЕЧАНИЕ-1", self.atm.dispatch(next_id))
         with self.assertRaisesRegex(AtmError, "a.txt"):
-            self.atm.result(next_id, "второй")
+            self.result(next_id, "второй")
         self.assertEqual(self.status(next_id), "running")
-        self.atm.result(next_id, "второй", allow_missing=True)
+        self.result(next_id, "второй", allow_missing=True)
 
     def test_limit_three_and_three(self):
         task_id = self.running()
         for number in (1, 2, 3):
-            review_id = self.atm.result(task_id, f"р{number}")
+            review_id = self.result(task_id, f"р{number}")
             self.atm.dispatch(review_id)
-            next_id = self.atm.review(review_id, "CHANGES REQUIRED", f"з{number}")
+            next_id = self.review(review_id, "CHANGES REQUIRED", f"з{number}")
             if number < 3:
                 self.atm.dispatch(next_id)
                 task_id = next_id
@@ -194,15 +220,15 @@ class Exchange(Case):
     def test_early_endings(self):
         for verdict, state in (("APPROVED", "approved"), ("APPROVED WITH NOTES", "approved"),
                                ("REJECTED", "needs_owner_decision")):
-            review_id = self.atm.result(self.running(), "р")
+            review_id = self.result(self.running(), "р")
             self.atm.dispatch(review_id)
-            self.assertIsNone(self.atm.review(review_id, verdict, "т"))
+            self.assertIsNone(self.review(review_id, verdict, "т"))
             self.assertEqual(self.cycle(review_id)["state"], state)
         task_id = self.running()
-        self.assertIsNone(self.atm.result(task_id, "не вышло", failed=True))
+        self.assertIsNone(self.result(task_id, "не вышло", failed=True))
         self.assertEqual((self.status(task_id), self.cycle(task_id)["state"]), ("failed", "needs_owner_decision"))
         task_id = self.running("codex")
-        self.assertIsNone(self.atm.result(task_id, "анализ"))
+        self.assertIsNone(self.result(task_id, "анализ"))
         self.assertEqual(self.cycle(task_id)["state"], "finished")
         task_id = self.running()
         self.atm.cancel(task_id)
@@ -211,16 +237,16 @@ class Exchange(Case):
     def test_review_must_be_running_and_role_is_fixed(self):
         task_id = self.running()
         with self.assertRaisesRegex(AtmError, "ещё не создано"):
-            self.atm.review(task_id, "APPROVED", "т")
-        review_id = self.atm.result(task_id, "р")
+            self.review(task_id, "APPROVED", "т")
+        review_id = self.result(task_id, "р")
         with self.assertRaisesRegex(AtmError, "запрещён"):
-            self.atm.review(review_id, "APPROVED", "т")
+            self.review(review_id, "APPROVED", "т")
         self.assertIsNone(self.store.task(task_id)["review_verdict"])
         with self.assertRaises(AtmError):
             self.atm.assign(review_id, "claude")
         self.atm.dispatch(review_id)
         with self.assertRaises(AtmError):
-            self.atm.result(review_id, "р")
+            self.result(review_id, "р")
 
     def test_dispatch_is_not_recorded_if_output_fails(self):
         self.quotas()
@@ -228,6 +254,55 @@ class Exchange(Case):
         with self.assertRaisesRegex(AtmError, "не пуста"):
             self.atm.dispatch(task_id, self.root)
         self.assertEqual(self.status(task_id), "queued")
+
+
+class Attempts(Case):
+    def restart(self, task_id, role=None):
+        self.atm.pause(task_id)
+        self.atm.resume(task_id)
+        if role:
+            self.atm.assign(task_id, role)
+        return self.atm.dispatch(task_id)
+
+    def refused(self, task_id, call, *args, **options):
+        before = (tuple(self.store.task(task_id)), len(self.store.tasks()), len(self.store.events(task_id)))
+        with self.assertRaisesRegex(AtmError, "попытке"):
+            call(*args, **options)
+        after = (tuple(self.store.task(task_id)), len(self.store.tasks()), len(self.store.events(task_id)))
+        self.assertEqual(after, before)
+        self.assertEqual(self.status(task_id), "running")
+
+    def test_late_result_of_another_role_or_same_role(self):
+        for role in ("codex", None):
+            for first in ("claude", "codex"):
+                with self.subTest(first=first, then=role or first):
+                    task_id = self.running(first)
+                    self.assertIn(f"Попытка: {task_id}.2\n", self.restart(task_id, role))
+                    self.refused(task_id, self.atm.result, task_id, f"{task_id}.1", "старый ответ")
+                    self.refused(task_id, self.atm.result, task_id, f"{task_id}.1", "сбой", failed=True)
+                    self.atm.result(task_id, f"{task_id}.2", "новый ответ")
+                    self.assertEqual(self.status(task_id), "completed")
+
+    def test_late_review(self):
+        task_id = self.running()
+        review_id = self.result(task_id, "р")
+        self.atm.dispatch(review_id)
+        self.restart(review_id)
+        for name in (task_id, review_id):
+            self.refused(review_id, self.atm.review, name, f"{review_id}.1", "APPROVED", "старый")
+        self.refused(review_id, self.atm.result, review_id, f"{review_id}.1", "сбой", failed=True)
+        self.assertIsNone(self.store.task(task_id)["review_verdict"])
+        self.atm.review(review_id, f"{review_id}.2", "APPROVED", "новый")
+        self.assertEqual(self.store.task(task_id)["review_verdict"], "APPROVED")
+
+    def test_answer_of_another_task(self):
+        first, second = self.running(), self.running()
+        self.refused(second, self.atm.result, second, f"{first}.1", "чужой ответ")
+
+    def test_quota_pause_is_not_an_attempt(self):
+        task_id = self.atm.create("a", role="claude")
+        self.atm.dispatch(task_id)
+        self.assertIsNone(attempt_id(self.store.task(task_id)))
 
 
 class Apply(Case):
@@ -244,8 +319,8 @@ class Apply(Case):
         self.assertEqual(self.tree(), before)
         with self.assertRaisesRegex(AtmError, "нет записи"):
             files.rollback(self.store, task_id)
-        self.assertEqual([e["type"] for e in self.store.events(task_id)][-3:],
-                         ["apply_prepared", "applied", "rolled_back"])
+        self.assertEqual([e["type"] for e in self.store.events(task_id)][-4:],
+                         ["apply_prepared", "applied", "rollback_started", "rolled_back"])
 
     def test_not_approved_needs_owner_decision(self):
         task_id = self.approved({"a.txt": "1"}, "REJECTED")
@@ -292,7 +367,7 @@ class Apply(Case):
         with mock.patch.object(files, "write", crash), self.assertRaises(KeyboardInterrupt):
             files.apply(self.store, task_id)
         self.assertNotEqual(self.tree(), before)
-        with self.assertRaisesRegex(AtmError, "прерванная запись"):
+        with self.assertRaisesRegex(AtmError, "не завершена запись"):
             files.apply(self.store, task_id)
         files.rollback(self.store, task_id)
         self.assertEqual(self.tree(), before)
@@ -316,6 +391,109 @@ class Apply(Case):
         files.rollback(self.store, first)
         self.assertEqual(self.tree(), {})
 
+    def test_rollback_order_with_different_case(self):
+        """H1: на Windows One.txt и one.txt — один файл, и откат обязан это видеть."""
+        first, second = self.approved({"One.txt": "A"}), self.approved({"one.txt": "A"})
+        files.apply(self.store, first)
+        same = (self.project / "one.txt").exists()
+        files.apply(self.store, second)
+        if same:
+            with self.assertRaisesRegex(AtmError, f"rollback {second}"):
+                files.rollback(self.store, first)
+            self.assertEqual((self.project / "One.txt").read_text(encoding="utf-8"), "A")
+        else:  # файловая система различает регистр: это два независимых файла
+            files.rollback(self.store, first)
+            self.assertEqual(set(self.tree()), {"one.txt"})
+        files.rollback(self.store, second)
+        if same:
+            files.rollback(self.store, first)
+        self.assertEqual(self.tree(), {})
+
+    def test_one_file_under_two_names(self):
+        """То же на любой системе: второе имя того же файла создаёт жёсткая ссылка."""
+        first, second = self.approved({"One.txt": "A"}), self.approved({"two.txt": "A"})
+        files.apply(self.store, first)
+        os.link(self.project / "One.txt", self.project / "two.txt")
+        files.apply(self.store, second)
+        with self.assertRaisesRegex(AtmError, f"rollback {second}"):
+            files.rollback(self.store, first)
+        self.assertTrue((self.project / "One.txt").exists())
+        files.rollback(self.store, second)
+        files.rollback(self.store, first)
+
+    def test_rollback_order_with_nested_projects(self):
+        outer = self.approved({"sub/a.txt": "A"})
+        files.apply(self.store, outer)
+        project, self.project = self.project, self.project / "sub"
+        inner = self.approved({"a.txt": "A"})
+        files.apply(self.store, inner)
+        with self.assertRaisesRegex(AtmError, f"rollback {inner}"):
+            files.rollback(self.store, outer)
+        files.rollback(self.store, inner)
+        files.rollback(self.store, outer)
+        self.assertEqual(list(project.iterdir()), [])
+
+    def test_rollback_refuses_manual_delete_or_restore(self):
+        """M1: до первой правки каждый файл должен быть таким, каким его записал apply."""
+        (self.project / "old.txt").write_text("старый", encoding="utf-8")
+        contents = {"alpha.txt": "а", "beta.txt": "б", "old.txt": "новый"}
+        task_id = self.approved(contents)
+        files.apply(self.store, task_id)
+        (self.project / "alpha.txt").unlink()
+        (self.project / "old.txt").write_text("старый", encoding="utf-8")
+        before = self.tree()
+        with self.assertRaisesRegex(AtmError, "alpha.txt, old.txt"):
+            files.rollback(self.store, task_id)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(files.unfinished(self.store), [])  # откат не начинался
+        for name in ("alpha.txt", "old.txt"):
+            (self.project / name).write_text(contents[name], encoding="utf-8")
+        files.rollback(self.store, task_id)
+        self.assertEqual({k: v.decode() for k, v in self.tree().items()}, {"old.txt": "старый"})
+
+    def test_interrupted_rollback_blocks_apply_and_continues(self):
+        """M2: начатый откат виден после повторного открытия базы и не даёт писать в проект."""
+        for name in ("a.txt", "b.txt"):
+            (self.project / name).write_text("old", encoding="utf-8")
+        before = self.tree()
+        task_id = self.approved({"a.txt": "new", "b.txt": "new"})
+        other = self.approved({"a.txt": "other"})
+        files.apply(self.store, task_id)
+        real = files.write
+
+        def broken(root, path, content):
+            if path == "b.txt":
+                raise OSError("файл занят")
+            real(root, path, content)
+
+        with mock.patch.object(files, "write", broken), self.assertRaisesRegex(AtmError, f"rollback {task_id}"):
+            files.rollback(self.store, task_id)
+        self.assertEqual({k: v.decode() for k, v in self.tree().items()}, {"a.txt": "old", "b.txt": "new"})
+        with Store(self.db) as store:
+            for blocked in (other, task_id):
+                with self.assertRaisesRegex(AtmError, f"rollback {task_id}"):
+                    files.apply(store, blocked)
+            (self.project / "b.txt").write_text("чужое", encoding="utf-8")
+            with self.assertRaisesRegex(AtmError, "b.txt"):  # чужую правку не затираем и при повторе
+                files.rollback(store, task_id)
+            (self.project / "b.txt").write_text("new", encoding="utf-8")
+            files.rollback(store, task_id)
+            self.assertEqual(self.tree(), before)
+            files.apply(store, other)
+        types = [e["type"] for e in self.store.events(task_id)]
+        self.assertEqual(types[-3:], ["applied", "rollback_started", "rolled_back"])
+
+    def test_created_folders_are_removed(self):
+        """L1: соседние ветви убираются, папка с посторонним файлом остаётся."""
+        task_id = self.approved({"a/b/x.txt": "1", "a/c/y.txt": "2"})
+        files.apply(self.store, task_id)
+        files.rollback(self.store, task_id)
+        self.assertEqual(self.tree(), {})
+        files.apply(self.store, task_id)
+        (self.project / "a" / "c" / "own.txt").write_text("свой", encoding="utf-8")
+        files.rollback(self.store, task_id)
+        self.assertEqual(set(self.tree()), {"a", "a/c", "a/c/own.txt"})
+
     def test_bad_paths(self):
         for path in ("", "/etc/x", "../x", "a/../../x", "C:/x", "C:\\x", "a//b", ".git/config", "a/.GIT/x",
                      "a.txt:stream", "nul", "con.txt", "a.", "a ", "dir/"):
@@ -325,23 +503,40 @@ class Apply(Case):
         with self.assertRaises(AtmError):
             files.clean_paths(["a.txt", "A.txt"])
 
-    def test_links_are_refused(self):
-        outside = self.root / "outside"
-        outside.mkdir()
-        try:
-            os.symlink(outside, self.project / "d", target_is_directory=True)
-        except OSError as error:
-            self.skipTest(f"ссылки недоступны: {error}")
+    def check_link(self):
         task_id = self.approved({"d/a.txt": "1"})
         with self.assertRaisesRegex(AtmError, "ссылка"):
             files.apply(self.store, task_id)
-        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(list((self.root / "outside").iterdir()), [])
 
-    def test_database_is_protected(self):
+    def test_symlinks_are_refused(self):
+        (self.root / "outside").mkdir()
+        try:
+            os.symlink(self.root / "outside", self.project / "d", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"символические ссылки недоступны: {error}")
+        self.check_link()
+
+    @unittest.skipUnless(os.name == "nt", "точки соединения есть только в Windows")
+    def test_junctions_are_refused(self):
+        import _winapi
+
+        (self.root / "outside").mkdir()
+        _winapi.CreateJunction(str(self.root / "outside"), str(self.project / "d"))
+        self.addCleanup(os.rmdir, self.project / "d")
+        self.check_link()
+
+    def test_only_database_files_are_protected(self):
         self.project = self.root
-        task_id = self.approved({"atm.db": "1"})
-        with self.assertRaisesRegex(AtmError, "базы"):
-            files.apply(self.store, task_id)
+        for name in ("atm.db", "atm.db-journal", "atm.db-wal/x"):
+            task_id = self.approved({name: "1"})
+            with self.subTest(name=name), self.assertRaisesRegex(AtmError, "базы"):
+                files.apply(self.store, task_id)
+        task_id = self.approved({"atm.db.txt": "1"})
+        files.apply(self.store, task_id)
+        self.assertTrue((self.root / "atm.db.txt").exists())
+        files.rollback(self.store, task_id)
+        self.assertFalse((self.root / "atm.db.txt").exists())
 
 
 class Cli(Case):
@@ -363,10 +558,11 @@ class Cli(Case):
         self.run_cli("quota", "codex", "available", "--note", "проверено")
         self.run_cli("resume", 1)
         self.assertIn("Постановка из файла", self.run_cli("dispatch", 1, "--out", self.root / "b1"))
-        self.assertIn("ревью 2", self.run_cli("result", 1, "--text", "готово", "--source", self.source,
+        self.assertIn("ревью 2", self.run_cli("result", 1, "--attempt", "1.1", "--text", "готово", "--source", self.source,
                                               "--file", "a.txt"))
         self.run_cli("dispatch", 2)
-        self.assertIn("approved", self.run_cli("review", 2, "--verdict", "APPROVED_WITH_NOTES", "--text", "хорошо"))
+        self.assertIn("approved", self.run_cli("review", 2, "--attempt", "2.1", "--verdict",
+                                               "APPROVED_WITH_NOTES", "--text", "хорошо"))
         self.run_cli("apply", 1, "--file", "a.txt")
         self.assertIn("a.txt", self.tree())
         self.run_cli("rollback", 1)

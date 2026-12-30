@@ -18,6 +18,11 @@ def _choice(value, allowed, name):
     return value
 
 
+def attempt_id(task):
+    """Идентификатор запуска, например 3.2 — второй запуск задачи 3. None, если запусков не было."""
+    return f"{task['id']}.{task['attempt']}" if task["attempt"] else None
+
+
 class Orchestrator:
     def __init__(self, store):
         self.store = store
@@ -70,11 +75,21 @@ class Orchestrator:
             if reason:
                 self.store.change_status(task, "paused", pause_reason=reason, quota=state, observed_at=observed_at)
                 return None
-            self.store.change_status(task, "running", quota=state, observed_at=observed_at)
+            self.store.db.execute("UPDATE tasks SET attempt = attempt + 1 WHERE id = ?", (task_id,))
+            self.store.change_status(task, "running", quota=state, observed_at=observed_at,
+                                     attempt=attempt_id(self.store.task(task_id)))
             # Если папку записать не удалось, запуск не фиксируется.
             return self.brief(task_id, out)
 
-    def result(self, task_id, text, source=None, paths=(), failed=False, allow_missing=False):
+    @staticmethod
+    def _check_attempt(task, attempt):
+        """Ответ принимается только от текущего запуска."""
+        if task["status"] == "running" and attempt != attempt_id(task):
+            raise AtmError(
+                f"Ответ относится к попытке {attempt}, а сейчас выполняется {attempt_id(task)}. Ответ не принят."
+            )
+
+    def result(self, task_id, attempt, text, source=None, paths=(), failed=False, allow_missing=False):
         """Принимает итог работы. Возвращает номер автоматически созданного ревью или None."""
         text = _required(text, "Результат")
         paths = project_files.clean_paths(paths)
@@ -89,13 +104,14 @@ class Orchestrator:
                 raise AtmError(f"Файл {path} не найден в {source}.")
         with self.store.transaction():
             task = self.store.task(task_id)
+            self._check_attempt(task, attempt)
             if failed:
-                self.store.change_status(task, "failed", result=text)
+                self.store.change_status(task, "failed", result=text, attempt=attempt)
                 self.store.set_cycle(task, "needs_owner_decision", f"задача {task_id} не выполнена")
                 return None
             if task["kind"] == "review":
                 raise AtmError(f"Это ревью. Запишите вердикт командой: review {task_id} --verdict ...")
-            self.store.change_status(task, "completed", result=text, files=paths)
+            self.store.change_status(task, "completed", result=text, files=paths, attempt=attempt)
             if task["cycle_count"] > 1 and not allow_missing:
                 previous = self._step(task["cycle_id"], "work", task["cycle_count"] - 1)
                 missing = [row["path"] for row in self.store.files(previous["id"]) if row["path"] not in contents]
@@ -115,7 +131,7 @@ class Orchestrator:
                 task["cycle_id"], "review", task["title"], task["description"], "codex", task["cycle_count"]
             )
 
-    def review(self, task_id, verdict, text):
+    def review(self, task_id, attempt, verdict, text):
         """Записывает вердикт. Возвращает номер следующего задания Claude или None, если цикл окончен."""
         verdict = " ".join(verdict.upper().replace("_", " ").replace("-", " ").split())
         _choice(verdict, VERDICTS, "Вердикт")
@@ -126,7 +142,8 @@ class Orchestrator:
                 task = self._step(task["cycle_id"], "review", task["cycle_count"])
                 if task is None:
                     raise AtmError(f"Для задачи {task_id} ревью ещё не создано: сначала нужен её результат.")
-            self.store.change_status(task, "completed", result=text, verdict=verdict)
+            self._check_attempt(task, attempt)
+            self.store.change_status(task, "completed", result=text, verdict=verdict, attempt=attempt)
             work = self._step(task["cycle_id"], "work", task["cycle_count"])
             self.store.db.execute(
                 "UPDATE tasks SET review_verdict = ?, updated_at = ? WHERE id IN (?, ?)",
@@ -180,6 +197,7 @@ class Orchestrator:
             f"# {'Ревью' if review else 'Задание'} {task_id}: {task['title']}",
             "",
             f"Исполнитель: {task['role'] or 'не назначен'}. Круг {number} из {MAX_ROUNDS}.",
+            f"Попытка: {attempt_id(task) or 'ещё не запущена'}",
         ]
         if cycle["project"]:
             lines.append(f"Проект: {cycle['project']}")
@@ -196,7 +214,7 @@ class Orchestrator:
             lines += [f"- {row['path']} (SHA-256 {row['sha256']})" for row in files]
             lines += ["", "Файлы лежат в папке files рядом с этим заданием." if out else
                       f"Выгрузить файлы: status {task_id} --brief --out ПАПКА", ""]
-        lines += ["## Что сделать", ""]
+        lines += ["## Что сделать", "", "Начни ответ со строки «Попытка: ...» из начала этого задания."]
         if review:
             lines += [
                 "Проверь результат последнего круга по постановке. Код не меняй. Для замечаний укажи уровень"

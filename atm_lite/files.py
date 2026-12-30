@@ -35,6 +35,21 @@ def clean_paths(texts):
     return paths
 
 
+def same_path(first, second):
+    """Один ли это файл или папка по правилам самой файловой системы (регистр, короткие имена)."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:  # чего-то нет на диске: различие только в регистре считаем совпадением
+        return str(first).casefold() == str(second).casefold()
+
+
+def _overlap(first, second):
+    """Совпадают ли папки или вложена ли одна в другую."""
+    return any(same_path(path, second) for path in (first, *first.parents)) or any(
+        same_path(path, first) for path in second.parents
+    )
+
+
 def folder(text):
     path = Path(text).resolve()
     if not path.is_dir():
@@ -116,7 +131,7 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
                 "Владелец может разрешить запись явно: --owner-decision \"причина\"."
             )
         requested = str(folder(project)) if project else None
-        if cycle["project"] and requested and os.path.normcase(cycle["project"]) != os.path.normcase(requested):
+        if cycle["project"] and requested and not same_path(cycle["project"], requested):
             raise AtmError(f"Для задачи разрешён только проект {cycle['project']}.")
         if not (cycle["project"] or requested):
             raise AtmError("Для задачи не задан проект. Укажите папку: --project ПАПКА.")
@@ -129,18 +144,17 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
             raise AtmError(f"Этих файлов нет в результате задачи {task_id}: {', '.join(unknown)}.")
         if not chosen:
             raise AtmError(f"В результате задачи {task_id} нет файлов.")
-        unfinished = store.db.execute(
-            "SELECT task_id FROM applies WHERE project = ? AND state = 'prepared'", (str(root),)
-        ).fetchone()
-        if unfinished:
-            raise AtmError(
-                f"В этом проекте есть прерванная запись. Сначала выполните: rollback {unfinished['task_id']}."
-            )
+        for row in unfinished(store):
+            if _overlap(root, Path(row["project"])):
+                raise AtmError(
+                    f"В этом проекте не завершена запись или откат. Сначала выполните: rollback {row['task_id']}."
+                )
 
+        protected = [f"{store.path}{suffix}" for suffix in ("", "-journal", "-wal", "-shm")]
         before, new_dirs = {}, []
         for path in chosen:
             target = locate(root, path)
-            if os.path.normcase(target).startswith(os.path.normcase(store.path)):
+            if any(same_path(part, name) for part in (target, *target.parents) for name in protected):
                 raise AtmError("Нельзя записывать поверх базы ATM-Lite.")
             before[path] = read(root, path)
             parent = path.rpartition("/")[0]
@@ -182,6 +196,14 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
     return apply_id, root, chosen
 
 
+def unfinished(store):
+    """Прерванные записи и начатые, но не завершённые откаты."""
+    return store.db.execute(
+        "SELECT * FROM applies WHERE state = 'prepared' OR (state = 'applied' AND rollback_started_at IS NOT NULL)"
+        " ORDER BY id"
+    ).fetchall()
+
+
 def rollback(store, task_id):
     """Отменяет последнюю неотменённую запись задачи. Возвращает (номер, папка, файлы)."""
     store.task(task_id)
@@ -191,26 +213,47 @@ def rollback(store, task_id):
     if row is None:
         raise AtmError(f"У задачи {task_id} нет записи, которую можно отменить.")
     newer = store.db.execute(
-        "SELECT a.task_id, f.path FROM applies a JOIN apply_files f ON f.apply_id = a.id"
-        " JOIN apply_files mine ON mine.apply_id = ? AND mine.path = f.path"
-        " WHERE a.id > ? AND a.project = ? AND a.state <> 'rolled_back' ORDER BY a.id DESC",
-        (row["id"], row["id"], row["project"]),
-    ).fetchone()
-    if newer:
-        raise AtmError(
-            f"{newer['path']} позже записан задачей {newer['task_id']}. Сначала выполните: rollback {newer['task_id']}."
-        )
-    return row["id"], Path(row["project"]), _undo(store, row["id"])
+        "SELECT a.task_id, a.project, f.path FROM applies a JOIN apply_files f ON f.apply_id = a.id"
+        " WHERE a.id > ? AND a.state <> 'rolled_back' ORDER BY a.id DESC",
+        (row["id"],),
+    ).fetchall()
+    mine = [
+        Path(row["project"], file["path"])
+        for file in store.db.execute("SELECT path FROM apply_files WHERE apply_id = ?", (row["id"],))
+    ]
+    # Сравниваем сами файлы, а не строки: на Windows One.txt и one.txt — один файл.
+    for other in newer:
+        if any(same_path(path, Path(other["project"], other["path"])) for path in mine):
+            raise AtmError(
+                f"{other['path']} позже записан задачей {other['task_id']}. "
+                f"Сначала выполните: rollback {other['task_id']}."
+            )
+    try:
+        return row["id"], Path(row["project"]), _undo(store, row["id"])
+    except OSError as error:
+        raise AtmError(f"Откат не завершён: {error}. Устраните причину и повторите: rollback {task_id}.") from error
 
 
 def _undo(store, apply_id):
     record = store.db.execute("SELECT * FROM applies WHERE id = ?", (apply_id,)).fetchone()
     files = store.db.execute("SELECT * FROM apply_files WHERE apply_id = ? ORDER BY path", (apply_id,)).fetchall()
     root = folder(record["project"])
-    # Сначала проверяем всё: чужие правки, сделанные после записи, не затираем.
-    changed = [row["path"] for row in files if read(root, row["path"]) not in (row["before"], row["after"])]
+    # Прерванная операция оставляет смесь старых и новых файлов. Во всех остальных случаях
+    # каждый файл обязан быть таким, каким его записал apply, иначе его менял кто-то другой.
+    interrupted = record["state"] == "prepared" or record["rollback_started_at"] is not None
+    changed = []
+    for row in files:
+        current = read(root, row["path"])
+        if current != row["after"] and not (interrupted and current == row["before"]):
+            changed.append(row["path"])
     if changed:
-        raise AtmError(f"После записи файлы изменены, откат их затёр бы: {', '.join(changed)}. Ничего не изменено.")
+        raise AtmError(
+            f"После записи файлы изменены или удалены: {', '.join(changed)}. Откат не выполнен, файлы не тронуты."
+        )
+    if record["rollback_started_at"] is None:
+        with store.transaction():
+            store.db.execute("UPDATE applies SET rollback_started_at = ? WHERE id = ?", (now(), apply_id))
+            store.add_event(record["task_id"], "rollback_started", apply_id=apply_id)
     for row in files:
         current = read(root, row["path"])
         if current == row["before"]:
@@ -221,7 +264,7 @@ def _undo(store, apply_id):
             locate(root, row["path"]).unlink()
         else:
             write(root, row["path"], row["before"])
-    for path in json.loads(record["created_dirs"]):  # от вложенных к внешним
+    for path in sorted(json.loads(record["created_dirs"]), key=lambda path: path.count("/"), reverse=True):
         try:
             (root / path).rmdir()
         except OSError:

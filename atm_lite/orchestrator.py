@@ -3,7 +3,9 @@
 from . import briefs
 from . import files as project_files
 from .briefs import attempt_id
-from .store import MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, UsageError, now
+from .store import (
+    CLOSED_BY_OWNER, MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, UsageError, closed_by_owner, now,
+)
 
 
 def _required(text, name):
@@ -189,6 +191,28 @@ class Orchestrator:
             task = self.store.task(task_id)
             self.store.change_status(task, "cancelled")
             self.store.set_cycle(task, "cancelled", f"отменена задача {task_id}")
+
+    def close(self, task_id, reason):
+        """Владелец закрывает цикл, который ждёт его решения. Задачи, вердикты и файлы не меняются."""
+        reason = " ".join(_required(reason, "Причина закрытия").split())
+        with self.store.transaction():
+            task = self.store.task(task_id)
+            cycle = self.store.cycle(task["cycle_id"])
+            if cycle is None:
+                raise AtmError(f"Цикл задачи {task_id} повреждён. Выполните doctor.")
+            if closed_by_owner(cycle):
+                raise AtmError(f"Цикл задачи {task_id} уже {cycle['reason']}.")
+            if cycle["state"] != "needs_owner_decision":
+                hint = " Чтобы прекратить начатую работу, используйте cancel." if cycle["state"] == "active" else ""
+                raise AtmError(f"Закрыть можно только цикл, который ждёт решения владельца (needs_owner_decision), "
+                               f"а цикл задачи {task_id} сейчас {cycle['state']}.{hint}")
+            numbers = {row["id"] for row in self.store.tasks(cycle["id"])}
+            for row in project_files.unfinished(self.store):
+                if row["task_id"] in numbers:
+                    raise AtmError(f"В этом цикле не завершена запись или откат. Сначала выполните: "
+                                   f"rollback {row['task_id']}.")
+            self.store.set_cycle(task, "finished", CLOSED_BY_OWNER + reason, event="closed",
+                                 decision_was_needed=cycle["reason"])
 
     def _step(self, cycle_id, kind, number):
         return self.store.db.execute(

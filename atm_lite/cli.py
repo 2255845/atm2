@@ -45,6 +45,7 @@ def _parser():
 
     sub = command("status", "сводка по циклам и квотам или подробности одной задачи", with_id=False, aliases=["list"])
     sub.add_argument("id", type=int, nargs="?", help="номер задачи")
+    sub.add_argument("--all", action="store_true", help="без номера: показать и закрытые владельцем циклы")
     sub.add_argument("--brief", action="store_true", help="показать задание для агента")
     brief_options(sub, "вместе с --brief: выгрузить задание и файлы")
 
@@ -90,6 +91,8 @@ def _parser():
     command("pause", "поставить на паузу").add_argument("--reason", choices=PAUSE_REASONS, default="OWNER")
     command("resume", "вернуть в очередь")
     command("cancel", "отменить задачу и её цикл")
+    command("close", "закрыть цикл, который ждёт решения владельца").add_argument(
+        "--reason", required=True, metavar="ПРИЧИНА", help="почему владелец закрывает цикл; попадёт в журнал")
     return parser
 
 
@@ -126,7 +129,9 @@ def _run(args):
             if args.id is None:
                 if args.brief or args.out or args.template:
                     raise AtmError("Для --brief, --out и --template нужен номер задачи.")
-                print("\n".join(views.overview(store)))
+                print("\n".join(views.overview(store, args.all)))
+            elif args.all:
+                raise AtmError("--all работает только без номера задачи.")
             elif args.brief:
                 _print_brief(store, args, atm.brief(args.id, args.out, args.template))
             elif args.out or args.template:
@@ -181,6 +186,10 @@ def _run(args):
         elif name == "rollback":
             number, root, paths = files.rollback(store, args.id)
             print(f"Запись {number} в {root} отменена: {', '.join(paths)}.")
+        elif name == "close":
+            atm.close(args.id, args.reason)
+            print(f"Цикл задачи {args.id} «{store.task(args.id)['title']}» закрыт.")
+            _print_cycle(store, args.id)
         else:
             if name == "pause":
                 atm.pause(args.id, args.reason)

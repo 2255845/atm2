@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -701,7 +702,112 @@ class AnswerAttempt(CliCase):
         self.assertEqual(self.status(task_id), "running")
 
 
+    def test_late_review_answer_is_refused(self):
+        """H1: старый ответ Codex не проходит с номером текущей попытки."""
+        task_id = self.approved_later()
+        review_id = task_id + 1
+        late = self.root / "late.md"
+        late.write_text(f"Попытка: {review_id}.1\nвсё хорошо", encoding="utf-8")
+        for name in (review_id, task_id):
+            for attempt in (f"{review_id}.2", f"{review_id}.1"):
+                with self.subTest(name=name, attempt=attempt):
+                    out = self.run_cli("review", name, "--attempt", attempt, "--verdict", "APPROVED", "--text-file", late,
+                                       code=1)
+                    self.assertIn("не принят", out)
+                    self.assertEqual(self.status(review_id), "running")
+                    self.assertIsNone(self.store.task(task_id)["review_verdict"])
+        self.run_cli("apply", task_id, "--all", code=1)
+        self.assertEqual(self.tree(), {})
+        self.run_cli("review", review_id, "--attempt", f"{review_id}.2", "--verdict", "APPROVED", "--text",
+                     f"Попытка: {review_id}.2\nхорошо")
+        self.run_cli("apply", task_id, "--all")
+
+    def test_review_without_first_line_still_works(self):
+        review_id = self.approved_later() + 1
+        self.run_cli("review", review_id, "--attempt", f"{review_id}.2", "--verdict", "APPROVED", "--text", "хорошо")
+
+    def approved_later(self):
+        """Задача с файлом, ревью которой запущено второй раз."""
+        (self.source / "a.txt").write_text("1", encoding="utf-8")
+        task_id = self.running(project=self.project)
+        review_id = self.result(task_id, "р", self.source, ["a.txt"])
+        self.atm.dispatch(review_id)
+        self.atm.pause(review_id)
+        self.atm.resume(review_id)
+        self.atm.dispatch(review_id)
+        return task_id
+
+
 class Overview(CliCase):
+    def hint(self, task_id):
+        """Команда из строки «Ждём» сводки, разобранная как в командной строке."""
+        line = next(line for line in self.run_cli("status", task_id).splitlines() if "Ждём:" in line)
+        command = line.split("файлы: ", 1)[1]
+        return [part.replace("/", os.sep) if os.path.isabs(part) else part
+                for part in shlex.split(command.replace("\\", "/"))]
+
+    def test_hint_after_partial_apply_keeps_manual_edit(self):
+        """M1: предложенная команда дописывает остаток и не трогает уже записанное."""
+        task_id = self.approved({"a.txt": "new", "b c.txt": "new", "d.txt": "new"})
+        self.run_cli("apply", task_id, "--file", "a.txt")
+        (self.project / "a.txt").write_text("edit", encoding="utf-8")
+        command = self.hint(task_id)
+        self.assertEqual(command, ["apply", str(task_id), "--file", "b c.txt", "--file", "d.txt"])
+        self.run_cli(*command)
+        self.assertEqual({name: data.decode() for name, data in self.tree().items()},
+                         {"a.txt": "edit", "b c.txt": "new", "d.txt": "new"})
+        self.assertIn("Ждём: никого", self.run_cli("list"))
+
+    def without_project(self, verdict):
+        for name in ("a", "b"):
+            (self.source / name).write_text(name, encoding="utf-8")
+        task_id = self.running()
+        review_id = self.result(task_id, "р", self.source, ["a", "b"])
+        self.atm.dispatch(review_id)
+        self.review(review_id, verdict, "т")
+        folders = [self.root / "P 1", self.root / "Q"]
+        for path in folders:
+            path.mkdir()
+        return task_id, *folders
+
+    def test_projects_are_counted_separately(self):
+        """M2: a в P и b в Q — это не полный набор ни в одном из проектов."""
+        task_id, first, second = self.without_project("APPROVED")
+        out = self.run_cli("list")
+        self.assertIn("Проект: не закреплён", out)
+        self.assertIn(f"apply {task_id} --project ПАПКА --all", out)
+        self.run_cli("apply", task_id, "--project", first, "--file", "a")
+        self.assertEqual(self.hint(task_id), ["apply", str(task_id), "--project", str(first), "--file", "b"])
+        self.run_cli("apply", task_id, "--project", second, "--file", "b")
+        out = self.run_cli("status", task_id)
+        self.assertIn(f"Записано в {first}: a; осталось: b", out)
+        self.assertIn(f"Записано в {second}: b; осталось: a", out)
+        self.assertNotIn("Ждём: никого", out)
+        self.run_cli("rollback", task_id)
+        self.assertNotIn(f"Записано в {second}", self.run_cli("list"))
+        self.run_cli(*self.hint(task_id))
+        self.assertEqual(sorted(path.name for path in first.iterdir()), ["a", "b"])
+        out = self.run_cli("list")
+        self.assertIn(f"Записано в {first}: a, b (все файлы)", out)
+        self.assertIn("Ждём: никого", out)
+        self.run_cli("rollback", task_id)
+        self.assertEqual(self.hint(task_id)[-2:], ["--file", "b"])
+
+    def test_doctor_counts_projects_separately(self):
+        task_id, first, second = self.without_project("REJECTED")
+        for path, name in ((first, "a"), (second, "b")):
+            self.run_cli("apply", task_id, "--project", path, "--file", name, "--owner-decision", "да")
+        out = self.run_cli("doctor")
+        self.assertIn(f"записано в {first}: a; осталось: b", out)
+        self.assertIn(f"записано в {second}: b; осталось: a", out)
+        self.assertNotIn("все файлы", out)
+
+    def test_unfinished_apply_is_the_next_step(self):
+        task_id = self.approved({"a.txt": "1"})
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, task_id)
+        self.assertIn(f"Ждём: владельца — не завершена запись или откат: rollback {task_id}", self.run_cli("list"))
+
     def test_list_shows_who_is_waited_for(self):
         def shows(*texts):
             out = self.run_cli("list")
@@ -725,11 +831,13 @@ class Overview(CliCase):
         review_id = self.result(task_id, "р", self.source, ["a.txt", "b.txt"])
         shows(f"Ждём: codex — ждёт запуска: dispatch {review_id}")
         self.atm.dispatch(review_id)
-        shows(f"review {review_id} --attempt {review_id}.1")
+        shows(f"затем: review {review_id} --attempt N.M")
+        self.assertNotIn(f"--attempt {review_id}", self.run_cli("list") + self.run_cli("status", review_id))
         self.review(review_id, "APPROVED", "т")
-        shows("Вердикт Codex: APPROVED (круг 1)", f"можно записать файлы: apply {task_id}")
+        shows("Вердикт Codex: APPROVED (круг 1)", f"можно записать файлы: apply {task_id} --all")
         files.apply(self.store, task_id, ["a.txt"])
-        shows("оставшиеся файлы (b.txt)")
+        shows(f"Записано в {self.project}: a.txt; осталось: b.txt", f"оставшиеся файлы: apply {task_id} --file b.txt")
+        self.assertNotIn("--all", self.run_cli("list"))
         files.apply(self.store, task_id, ["b.txt"])
         shows("Ждём: никого — работа одобрена, файлы записаны")
         self.assertIn("Вердикт Codex: APPROVED", self.run_cli("status", task_id))
@@ -772,9 +880,9 @@ class Doctor(CliCase):
         out = self.run_cli("doctor")
         self.assertIn("claude: available", out)
         self.assertIn(f"задача {rejected + 1} «Задача» — работа отклонена", out)
-        self.assertNotIn("уже записаны", out)
+        self.assertNotIn("записано в", out)
         files.apply(self.store, rejected, owner_decision="да")
-        self.assertIn("уже записаны", self.run_cli("doctor"))
+        self.assertIn(f"записано в {self.project}: a.txt (все файлы)", self.run_cli("doctor"))
         files.rollback(self.store, rejected)
         with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             files.apply(self.store, rejected, owner_decision="да")
@@ -783,6 +891,38 @@ class Doctor(CliCase):
         self.assertEqual(self.db.read_bytes(), before)  # только смотрит
         files.rollback(self.store, rejected)
         self.run_cli("doctor")
+
+    def test_cycle_without_work_task(self):
+        """M3: пустой цикл и цикл без рабочей задачи попадают в отчёт, а не роняют его."""
+        self.quotas()
+        add = "INSERT INTO cycles (state, reason) VALUES ('needs_owner_decision', ?)"
+        empty = self.store.db.execute(add, ("пустой",)).lastrowid
+        lonely = self.store.db.execute(add, ("одно ревью",)).lastrowid
+        with self.store.transaction():
+            review_id = self.store.add_task(lonely, "review", "Ревью", "", "codex", 1)
+        for broken_reference in (False, True):
+            if broken_reference:
+                self.store.db.execute("PRAGMA foreign_keys = OFF")
+                self.store.db.execute("INSERT INTO task_files VALUES (77, 'a', x'00', '0')")
+            with self.subTest(broken_reference=broken_reference):
+                out = self.run_cli("doctor", code=1)
+                for text in ("ПОВРЕЖДЕНА", f"цикл {empty} (needs_owner_decision): в цикле нет ни одной задачи",
+                             f"цикл {lonely} (needs_owner_decision): в цикле нет рабочей задачи",
+                             "Незавершённые apply", "claude: available", f"цикл {empty} — пустой",
+                             f"задача {review_id} «Ревью» — одно ревью", "Итог: нужно вмешательство"):
+                    self.assertIn(text, out)
+                self.assertEqual("task_files" in out, broken_reference)
+        for command in (["list"], ["status", review_id]):
+            self.assertIn("ПОВРЕЖДЁН", self.run_cli(*command))
+
+    def test_unreadable_section_does_not_hide_others(self):
+        self.quotas()
+        self.store.db.execute("DROP TABLE apply_files")
+        self.store.db.execute("DROP TABLE applies")
+        out = self.run_cli("doctor", code=1)
+        self.assertIn("НЕ УДАЛОСЬ ПРОЧИТАТЬ", out)
+        self.assertIn("codex: available", out)
+        self.assertIn("needs_owner_decision", out)
 
     def test_broken_references_and_damaged_file(self):
         self.running()

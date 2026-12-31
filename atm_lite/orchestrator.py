@@ -77,6 +77,15 @@ class Orchestrator:
             return self.brief(task_id, out, template)
 
     @staticmethod
+    def _answer_attempt(attempt, text):
+        """Попытка из параметра или первой строки ответа. Если есть обе, они обязаны совпасть."""
+        written = briefs.attempt_from_answer(text)
+        if attempt and written and attempt != written:
+            raise AtmError(f"В --attempt указано {attempt}, а в первой строке ответа — попытка {written}. "
+                           "Ответ не принят: проверьте, что взяли нужный ответ.")
+        return attempt or written
+
+    @staticmethod
     def _check_attempt(task, attempt):
         """Ответ принимается только от текущего запуска."""
         if task["status"] == "running" and attempt != attempt_id(task):
@@ -90,11 +99,7 @@ class Orchestrator:
         Если attempt не задан, он берётся из первой строки ответа.
         """
         text = _required(text, "Результат")
-        written = briefs.attempt_from_answer(text)
-        if attempt and written and attempt != written:
-            raise AtmError(f"В --attempt указано {attempt}, а в первой строке ответа — попытка {written}. "
-                           "Ответ не принят: проверьте, что взяли нужный ответ.")
-        attempt = attempt or written
+        attempt = self._answer_attempt(attempt, text)
         if not attempt:
             raise UsageError("В первой строке ответа нет попытки вида «Попытка: 1.1». Укажите её: --attempt N.M.")
         paths = project_files.clean_paths(paths)
@@ -141,6 +146,7 @@ class Orchestrator:
         verdict = " ".join(verdict.upper().replace("_", " ").replace("-", " ").split())
         _choice(verdict, VERDICTS, "Вердикт")
         text = _required(text, "Ревью")
+        self._answer_attempt(attempt, text)
         with self.store.transaction():
             task = self.store.task(task_id)
             if task["kind"] == "work":  # можно назвать и саму задачу Claude

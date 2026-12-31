@@ -1,6 +1,8 @@
 """Сводки для владельца: list, status, history, doctor."""
 
 import json
+import re
+import sqlite3
 
 from . import files
 from .briefs import attempt_id
@@ -41,38 +43,92 @@ def _status(task):
     return task["status"] + (f" ({task['pause_reason']})" if task["pause_reason"] else "")
 
 
-def _unwritten(store, tasks):
-    """Номер последней рабочей задачи и её файлы, всего и ещё не записанные в проект."""
-    number = [task for task in tasks if task["kind"] == "work"][-1]["id"]
-    paths = {row["path"] for row in store.db.execute("SELECT path FROM task_files WHERE task_id = ?", (number,))}
-    written = store.db.execute(
-        "SELECT f.path FROM applies a JOIN apply_files f ON f.apply_id = a.id"
-        " WHERE a.task_id = ? AND a.state = 'applied' AND a.rollback_started_at IS NULL", (number,)
-    ).fetchall()
-    return number, paths, sorted(paths - {row["path"] for row in written})
+def _option(name, value):
+    """Параметр команды, который можно скопировать как есть: с кавычками, если они нужны."""
+    text = value if re.fullmatch(r"[\w./\\:+-]+", value) else f'"{value}"'
+    return f"{name}={text}" if value.startswith("-") else f"{name} {text}"
+
+
+def _last_work(tasks):
+    works = [task for task in tasks if task["kind"] == "work"]
+    return works[-1] if works else None
+
+
+def _damage(cycle, tasks):
+    """Чего не хватает циклу; None, если он цел. Штатные команды таких циклов не создают."""
+    if cycle is None:
+        return "нет записи о цикле"
+    if not tasks:
+        return "в цикле нет ни одной задачи"
+    return None if _last_work(tasks) else "в цикле нет рабочей задачи"
+
+
+def _written(store, work_id):
+    """Файлы результата и записи по проектам: [(проект, записанные, оставшиеся)]."""
+    paths = [row["path"] for row in store.db.execute(
+        "SELECT path FROM task_files WHERE task_id = ? ORDER BY path", (work_id,))]
+    projects = []
+    for row in store.db.execute(
+        "SELECT a.project, f.path FROM applies a JOIN apply_files f ON f.apply_id = a.id"
+        " WHERE a.task_id = ? AND a.state = 'applied' AND a.rollback_started_at IS NULL ORDER BY a.id, f.path",
+        (work_id,),
+    ).fetchall():
+        for project, done in projects:
+            if files.same_path(project, row["project"]):
+                break
+        else:
+            project, done = row["project"], set()
+            projects.append((project, done))
+        done.add(row["path"])
+    return paths, [(project, sorted(done), [path for path in paths if path not in done]) for project, done in projects]
+
+
+def _written_text(store, work_id):
+    """По строке на каждый проект, куда записаны файлы результата."""
+    return [f"записано в {project}: {', '.join(done)}" + (f"; осталось: {', '.join(left)}" if left else " (все файлы)")
+            for project, done, left in _written(store, work_id)[1]]
+
+
+def _after_approval(store, cycle, work_id):
+    if any(row["task_id"] == work_id for row in files.unfinished(store)):
+        return f"владельца — не завершена запись или откат: rollback {work_id}"
+    paths, projects = _written(store, work_id)
+    if not paths:
+        return "никого — работа одобрена"
+    if not projects:
+        where = "" if cycle["project"] else " --project ПАПКА"
+        return f"владельца — работа одобрена, можно записать файлы: apply {work_id}{where} --all"
+    # --all записал бы заново и те файлы, которые уже в проекте и могли быть изменены.
+    commands = []
+    for project, _, left in projects:
+        if left:
+            where = "" if cycle["project"] else " " + _option("--project", project)
+            commands.append(f"apply {work_id}{where} " + " ".join(_option("--file", path) for path in left))
+    if commands:
+        return f"владельца — работа одобрена, можно записать оставшиеся файлы: {'; '.join(commands)}"
+    return "никого — работа одобрена, файлы записаны в проект"
 
 
 def waiting(store, cycle_id):
     """Кого ждёт цикл и что делать дальше."""
     cycle, tasks = store.cycle(cycle_id), store.tasks(cycle_id)
+    if _damage(cycle, tasks):
+        return "владельца — цикл повреждён: doctor"
     task = tasks[-1]
     number, role = task["id"], task["role"]
-    work, paths, left = _unwritten(store, tasks)
     if cycle["state"] == "needs_owner_decision":
-        done = " Файлы последнего результата уже записаны в проект." if paths and not left else ""
-        return f"владельца — нужно решение: {cycle['reason']}.{done}"
+        return f"владельца — нужно решение: {cycle['reason']}"
     if cycle["state"] == "approved":
-        if left:
-            rest = "файлы" if len(left) == len(paths) else f"оставшиеся файлы ({', '.join(left)})"
-            return f"владельца — работа одобрена, можно записать {rest}: apply {work} --all или --file ПУТЬ"
-        return "никого — работа одобрена" + (", файлы записаны в проект" if paths else "")
+        return _after_approval(store, cycle, _last_work(tasks)["id"])
     if cycle["state"] == "finished":
         return "никого — работа завершена"
     if cycle["state"] == "cancelled":
         return f"никого — {cycle['reason']}"
     if task["status"] == "running":
-        command = (f"review {number} --attempt {attempt_id(task)} --verdict ВЕРДИКТ" if task["kind"] == "review"
-                   else f"result {number}") + " --text-file ОТВЕТ"
+        # Номер попытки берут из самого ответа: подставленный сюда выдал бы старый ответ за новый.
+        command = (f"review {number} --attempt N.M --verdict ВЕРДИКТ --text-file ОТВЕТ"
+                   " (N.M — из первой строки ответа)" if task["kind"] == "review"
+                   else f"result {number} --text-file ОТВЕТ")
         return f"{role} — ответ на попытку {attempt_id(task)}, затем: {command}"
     if role is None:
         return f"владельца — не назначена роль: assign {number} claude"
@@ -89,11 +145,16 @@ def waiting(store, cycle_id):
 def summary(store, cycle_id):
     """Сводка цикла: круг, состояние, последний вердикт, кого ждём."""
     cycle, tasks = store.cycle(cycle_id), store.tasks(cycle_id)
+    damage = _damage(cycle, tasks)
+    if damage:
+        return [f"Цикл {cycle_id}: ПОВРЕЖДЁН, {damage}. Выполните doctor."]
     lines = [f"Цикл {cycle_id}: круг {tasks[-1]['cycle_count']} из {MAX_ROUNDS}, {cycle['state']}"
              + (f" — {cycle['reason']}" if cycle["reason"] else "")]
+    lines.append(f"  Проект: {cycle['project'] or 'не закреплён, для apply нужен --project ПАПКА'}")
     verdicts = [task for task in tasks if task["kind"] == "review" and task["review_verdict"]]
     if verdicts:
         lines.append(f"  Вердикт Codex: {verdicts[-1]['review_verdict']} (круг {verdicts[-1]['cycle_count']})")
+    lines += [f"  {text[0].upper()}{text[1:]}" for text in _written_text(store, _last_work(tasks)["id"])]
     lines.append(f"  Ждём: {waiting(store, cycle_id)}")
     return lines
 
@@ -137,9 +198,9 @@ def details(store, task_id):
     for name in ("id", "title", "description", "role", "status", "pause_reason", "result", "review_verdict",
                  "cycle_count", "created_at", "updated_at"):
         lines.append(f"{name}: {task[name] if task[name] is not None else '-'}")
-    lines.append(f"проект: {cycle['project'] or '-'}")
+    lines.append(f"проект: {cycle and cycle['project'] or '-'}")
     lines.append("задачи цикла:")
-    lines += [_task_line(row) for row in store.tasks(cycle["id"])]
+    lines += [_task_line(row) for row in store.tasks(task["cycle_id"])]
     lines += [f"файл: {row['path']} ({len(row['content'])} байт)" for row in store.files(task_id)]
     return lines + ["журнал:"] + _events(store, task_id)
 
@@ -167,29 +228,58 @@ def history(store, task_id):
     return lines + ([f"Другие задачи этого цикла: {', '.join(others)}."] if others else [])
 
 
-def doctor(store):
-    """Возвращает (строки, есть ли неисправность). Ничего не исправляет."""
-    version = store.db.execute("PRAGMA user_version").fetchone()[0]
+def _check_database(store):
+    lines = [f"  версия {store.db.execute('PRAGMA user_version').fetchone()[0]}"]
     broken = [row[0] for row in store.db.execute("PRAGMA integrity_check").fetchall() if row[0] != "ok"]
     broken += [f"строка {row['rowid']} таблицы {row['table']} ссылается на отсутствующую запись в {row['parent']}"
                for row in store.db.execute("PRAGMA foreign_key_check").fetchall()]
-    lines = [f"База: {store.path}, версия {version}"]
+    for cycle in store.db.execute("SELECT * FROM cycles ORDER BY id").fetchall():
+        damage = _damage(cycle, store.tasks(cycle["id"]))
+        if damage:
+            broken.append(f"цикл {cycle['id']} ({cycle['state']}): {damage}")
     if broken:
-        lines += ["  ПОВРЕЖДЕНА. Остановите работу, сохраните копию файла и не удаляйте его: в нём точки отката."]
-        lines += [f"  {text}" for text in broken]
-    else:
-        lines.append("  исправна")
-    unfinished = _unfinished(store)
-    lines += ["Незавершённые apply и rollback:"] + ([f"  {line}" for line in unfinished] or ["  нет"])
-    lines += ["Квоты:"] + [f"  {quota_text(store, role)}" for role in ROLES]
-    lines.append("Ждут решения владельца (needs_owner_decision):")
-    stopped = store.db.execute("SELECT id, reason FROM cycles WHERE state = 'needs_owner_decision' ORDER BY id").fetchall()
-    for row in stopped:
+        lines.append("  ПОВРЕЖДЕНА. Остановите работу, сохраните копию файла и не удаляйте его: в нём точки отката.")
+        return lines + [f"  {text}" for text in broken], True
+    return lines + ["  исправна"], False
+
+
+def _check_unfinished(store):
+    lines = [f"  {line}" for line in _unfinished(store)]
+    return lines or ["  нет"], bool(lines)
+
+
+def _check_quotas(store):
+    return [f"  {quota_text(store, role)}" for role in ROLES], False
+
+
+def _check_decisions(store):
+    lines = []
+    for row in store.db.execute("SELECT * FROM cycles WHERE state = 'needs_owner_decision' ORDER BY id").fetchall():
         tasks = store.tasks(row["id"])
-        _, paths, left = _unwritten(store, tasks)
-        done = " (файлы уже записаны в проект)" if paths and not left else ""
-        lines.append(f"  задача {tasks[-1]['id']} «{tasks[0]['title']}» — {row['reason']}{done}")
-    if not stopped:
-        lines.append("  нет")
-    failed = bool(broken or unfinished)
+        title = f"задача {tasks[-1]['id']} «{tasks[0]['title']}»" if tasks else f"цикл {row['id']}"
+        lines.append(f"  {title} — {row['reason']}")
+        work = _last_work(tasks)
+        if work:
+            lines += [f"    {text}" for text in _written_text(store, work["id"])]
+    return lines or ["  нет"], False
+
+
+def doctor(store):
+    """Возвращает (строки, есть ли неисправность). Ничего не исправляет.
+
+    Разделы независимы: если один прочитать нельзя, остальные всё равно выводятся.
+    """
+    lines, failed = [], False
+    for title, check in (
+        (f"База: {store.path}", _check_database),
+        ("Незавершённые apply и rollback:", _check_unfinished),
+        ("Квоты:", _check_quotas),
+        ("Ждут решения владельца (needs_owner_decision):", _check_decisions),
+    ):
+        try:
+            found, bad = check(store)
+        except sqlite3.Error as error:
+            found, bad = [f"  НЕ УДАЛОСЬ ПРОЧИТАТЬ: {error}. Сохраните копию файла базы и не удаляйте его."], True
+        lines += [title, *found]
+        failed = failed or bad
     return lines + ["Итог: " + ("нужно вмешательство, см. выше." if failed else "неисправностей нет.")], failed

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from atm_lite import files
+from atm_lite.briefs import attempt_from_answer
 from atm_lite.cli import main
 from atm_lite.orchestrator import Orchestrator, attempt_id
 from atm_lite.store import TRANSITIONS, AtmError, Store
@@ -539,13 +541,19 @@ class Apply(Case):
         self.assertFalse((self.root / "atm.db.txt").exists())
 
 
-class Cli(Case):
-    def run_cli(self, *args, code=0):
+class CliCase(Case):
+    def run_both(self, *args, code=0):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             actual = main(["--db", str(self.db), *map(str, args)])
         self.assertEqual(actual, code, out.getvalue() + err.getvalue())
-        return out.getvalue() + err.getvalue()
+        return out.getvalue(), err.getvalue()
+
+    def run_cli(self, *args, code=0):
+        return "".join(self.run_both(*args, code=code))
+
+
+class Cli(CliCase):
 
     def test_whole_cycle(self):
         (self.source / "a.txt").write_text("код", encoding="utf-8")
@@ -589,6 +597,345 @@ class Cli(Case):
         missing = self.root / "missing.db"
         self.assertEqual(run(missing, "list").returncode, 1)
         self.assertFalse(missing.exists())
+
+
+class Briefs(CliCase):
+    def second_round(self):
+        """Исправление во втором круге: у первого круга есть файл и замечание."""
+        (self.source / "a.txt").write_text("один", encoding="utf-8")
+        task_id = self.running(project=self.project)
+        review_id = self.result(task_id, "РЕЗУЛЬТАТ-1", self.source, ["a.txt"])
+        self.atm.dispatch(review_id)
+        return self.review(review_id, "CHANGES REQUIRED", "ЗАМЕЧАНИЕ-1: цена $5")
+
+    def test_builtin_templates_by_role_and_round(self):
+        first = self.atm.brief(self.running())
+        self.assertTrue(first.startswith("# Задание"))
+        self.assertIn("Исполнитель: Claude. Круг 1 из 3", first)
+        self.assertNotIn("Что исправить", first)
+        self.assertIn("самостоятельная работа", self.atm.brief(self.running("codex")))
+        fix_id = self.second_round()
+        fix = self.atm.dispatch(fix_id)
+        self.assertTrue(fix.startswith("# Исправление"))
+        for text in (f"Попытка: {fix_id}.1\n", "Круг 2 из 3", "Что исправить: ревью Codex, круг 1, CHANGES REQUIRED",
+                     "РЕЗУЛЬТАТ-1", "a.txt (SHA-256"):
+            self.assertIn(text, fix)
+        self.assertEqual(fix.count("ЗАМЕЧАНИЕ-1: цена $5"), 1)
+        review = self.atm.brief(self.result(fix_id, "РЕЗУЛЬТАТ-2", allow_missing=True))
+        self.assertTrue(review.startswith("# Ревью"))
+        self.assertIn("APPROVED / APPROVED WITH NOTES / CHANGES REQUIRED / REJECTED", review)
+        self.assertLess(review.index("РЕЗУЛЬТАТ-2"), review.index("РЕЗУЛЬТАТ-1"))
+
+    def test_output_folder_has_previous_round(self):
+        def tree(root):
+            return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+        first = self.root / "o1"
+        self.atm.brief(self.running(), first)
+        self.assertEqual(tree(first), ["brief.md"])
+        fix_id, out = self.second_round(), self.root / "o2"
+        self.atm.dispatch(fix_id, out)
+        self.assertEqual(tree(out), ["brief.md", "files/a.txt", "previous_review.md"])
+        self.assertIn("ЗАМЕЧАНИЕ-1", (out / "previous_review.md").read_text(encoding="utf-8"))
+        (self.source / "a.txt").write_text("два", encoding="utf-8")
+        review_id, out = self.result(fix_id, "р2", self.source, ["a.txt"]), self.root / "o3"
+        self.atm.dispatch(review_id, out)
+        self.assertEqual(tree(out), ["brief.md", "files/a.txt", "previous_files/a.txt", "previous_review.md"])
+        self.assertEqual([(out / name / "a.txt").read_text(encoding="utf-8") for name in ("files", "previous_files")],
+                         ["два", "один"])
+
+    def test_own_template(self):
+        self.quotas()
+        task_id = self.atm.create("a", "стоит $10 и $title", "claude")
+        path = self.root / "own.md"
+        fields = "$attempt $description $remarks $files $history"
+        for text, error in (("$attempt", "обязательных"), (fields + " $nope", "неизвестные"), (fields + " $ ", r"\$\$")):
+            path.write_text(text, encoding="utf-8")
+            with self.subTest(text=text), self.assertRaisesRegex(AtmError, error):
+                self.atm.dispatch(task_id, template=path)
+            self.assertEqual((self.status(task_id), self.store.task(task_id)["attempt"]), ("queued", 0))
+        path.write_text("СВОЙ $$ " + fields, encoding="utf-8")
+        out, _ = self.run_both("dispatch", task_id, "--template", path)
+        self.assertTrue(out.startswith(f"СВОЙ $ {task_id}.1 стоит $10 и $title"))
+        self.run_cli("status", task_id, "--template", path, code=1)
+        with self.assertRaisesRegex(AtmError, "прочитать шаблон"):
+            self.atm.brief(task_id, template=self.root / "none.md")
+
+    def test_stdout_is_exactly_the_brief(self):
+        self.quotas()
+        task_id = self.atm.create("a", role="claude")
+        out, err = self.run_both("dispatch", task_id, "--out", self.root / "o")
+        self.assertEqual(out, (self.root / "o" / "brief.md").read_text(encoding="utf-8"))
+        self.assertIn("скопируйте", err)
+        self.assertEqual(self.run_both("status", task_id, "--brief")[0], out)
+
+
+class AnswerAttempt(CliCase):
+    def test_first_line(self):
+        for text in ("Попытка: 1.12", "\ufeffпопытка: 1.12\r\nдальше", "\n\n**Попытка: 1.12**\nдальше",
+                     "## Попытка 1.12", "`Попытка: 1.12`", "«Попытка: 1.12».", "**Попытка:** 1.12"):
+            with self.subTest(text=text):
+                self.assertEqual(attempt_from_answer(text), "1.12")
+        for text in ("", "готово\nПопытка: 1.12", "Попытка: 1.12.3", "Попытка: 1", "Попытка: 1.1 или 1.2",
+                     "Попытка: ещё не запущена", "Версия 1.12"):
+            with self.subTest(text=text):
+                self.assertIsNone(attempt_from_answer(text))
+
+    def test_result_takes_attempt_from_answer(self):
+        task_id = self.running()
+        self.assertIn("--attempt", self.run_cli("result", task_id, "--text", "готово", code=2))
+        self.assertEqual(self.status(task_id), "running")
+        answer = self.root / "answer.md"
+        answer.write_text(f"Попытка: {task_id}.1\n\nготово", encoding="utf-8-sig")
+        self.assertIn(f"Попытка {task_id}.1 взята", self.run_cli("result", task_id, "--text-file", answer))
+        self.assertEqual(self.status(task_id), "completed")
+
+    def test_late_answer_is_refused(self):
+        task_id = self.running()
+        self.atm.pause(task_id)
+        self.atm.resume(task_id)
+        self.atm.dispatch(task_id)
+        late = f"Попытка: {task_id}.1\nстарый ответ"
+        self.assertIn("не принят", self.run_cli("result", task_id, "--text", late, code=1))
+        self.assertIn("не принят", self.run_cli("result", task_id, "--text", late, "--failed", code=1))
+        # Номер, взятый из status, не выдаст старый ответ за новый.
+        self.assertIn("не принят", self.run_cli("result", task_id, "--attempt", f"{task_id}.2", "--text", late, code=1))
+        self.assertEqual(self.status(task_id), "running")
+
+
+    def test_late_review_answer_is_refused(self):
+        """H1: старый ответ Codex не проходит с номером текущей попытки."""
+        task_id = self.approved_later()
+        review_id = task_id + 1
+        late = self.root / "late.md"
+        late.write_text(f"Попытка: {review_id}.1\nвсё хорошо", encoding="utf-8")
+        for name in (review_id, task_id):
+            for attempt in (f"{review_id}.2", f"{review_id}.1"):
+                with self.subTest(name=name, attempt=attempt):
+                    out = self.run_cli("review", name, "--attempt", attempt, "--verdict", "APPROVED", "--text-file", late,
+                                       code=1)
+                    self.assertIn("не принят", out)
+                    self.assertEqual(self.status(review_id), "running")
+                    self.assertIsNone(self.store.task(task_id)["review_verdict"])
+        self.run_cli("apply", task_id, "--all", code=1)
+        self.assertEqual(self.tree(), {})
+        self.run_cli("review", review_id, "--attempt", f"{review_id}.2", "--verdict", "APPROVED", "--text",
+                     f"Попытка: {review_id}.2\nхорошо")
+        self.run_cli("apply", task_id, "--all")
+
+    def test_review_without_first_line_still_works(self):
+        review_id = self.approved_later() + 1
+        self.run_cli("review", review_id, "--attempt", f"{review_id}.2", "--verdict", "APPROVED", "--text", "хорошо")
+
+    def approved_later(self):
+        """Задача с файлом, ревью которой запущено второй раз."""
+        (self.source / "a.txt").write_text("1", encoding="utf-8")
+        task_id = self.running(project=self.project)
+        review_id = self.result(task_id, "р", self.source, ["a.txt"])
+        self.atm.dispatch(review_id)
+        self.atm.pause(review_id)
+        self.atm.resume(review_id)
+        self.atm.dispatch(review_id)
+        return task_id
+
+
+class Overview(CliCase):
+    def hint(self, task_id):
+        """Команда из строки «Ждём» сводки, разобранная как в командной строке."""
+        line = next(line for line in self.run_cli("status", task_id).splitlines() if "Ждём:" in line)
+        command = line.split("файлы: ", 1)[1]
+        return [part.replace("/", os.sep) if os.path.isabs(part) else part
+                for part in shlex.split(command.replace("\\", "/"))]
+
+    def test_hint_after_partial_apply_keeps_manual_edit(self):
+        """M1: предложенная команда дописывает остаток и не трогает уже записанное."""
+        task_id = self.approved({"a.txt": "new", "b c.txt": "new", "d.txt": "new"})
+        self.run_cli("apply", task_id, "--file", "a.txt")
+        (self.project / "a.txt").write_text("edit", encoding="utf-8")
+        command = self.hint(task_id)
+        self.assertEqual(command, ["apply", str(task_id), "--file", "b c.txt", "--file", "d.txt"])
+        self.run_cli(*command)
+        self.assertEqual({name: data.decode() for name, data in self.tree().items()},
+                         {"a.txt": "edit", "b c.txt": "new", "d.txt": "new"})
+        self.assertIn("Ждём: никого", self.run_cli("list"))
+
+    def without_project(self, verdict):
+        for name in ("a", "b"):
+            (self.source / name).write_text(name, encoding="utf-8")
+        task_id = self.running()
+        review_id = self.result(task_id, "р", self.source, ["a", "b"])
+        self.atm.dispatch(review_id)
+        self.review(review_id, verdict, "т")
+        folders = [self.root / "P 1", self.root / "Q"]
+        for path in folders:
+            path.mkdir()
+        return task_id, *folders
+
+    def test_projects_are_counted_separately(self):
+        """M2: a в P и b в Q — это не полный набор ни в одном из проектов."""
+        task_id, first, second = self.without_project("APPROVED")
+        out = self.run_cli("list")
+        self.assertIn("Проект: не закреплён", out)
+        self.assertIn(f"apply {task_id} --project ПАПКА --all", out)
+        self.run_cli("apply", task_id, "--project", first, "--file", "a")
+        self.assertEqual(self.hint(task_id), ["apply", str(task_id), "--project", str(first), "--file", "b"])
+        self.run_cli("apply", task_id, "--project", second, "--file", "b")
+        out = self.run_cli("status", task_id)
+        self.assertIn(f"Записано в {first}: a; осталось: b", out)
+        self.assertIn(f"Записано в {second}: b; осталось: a", out)
+        self.assertNotIn("Ждём: никого", out)
+        self.run_cli("rollback", task_id)
+        self.assertNotIn(f"Записано в {second}", self.run_cli("list"))
+        self.run_cli(*self.hint(task_id))
+        self.assertEqual(sorted(path.name for path in first.iterdir()), ["a", "b"])
+        out = self.run_cli("list")
+        self.assertIn(f"Записано в {first}: a, b (все файлы)", out)
+        self.assertIn("Ждём: никого", out)
+        self.run_cli("rollback", task_id)
+        self.assertEqual(self.hint(task_id)[-2:], ["--file", "b"])
+
+    def test_doctor_counts_projects_separately(self):
+        task_id, first, second = self.without_project("REJECTED")
+        for path, name in ((first, "a"), (second, "b")):
+            self.run_cli("apply", task_id, "--project", path, "--file", name, "--owner-decision", "да")
+        out = self.run_cli("doctor")
+        self.assertIn(f"записано в {first}: a; осталось: b", out)
+        self.assertIn(f"записано в {second}: b; осталось: a", out)
+        self.assertNotIn("все файлы", out)
+
+    def test_unfinished_apply_is_the_next_step(self):
+        task_id = self.approved({"a.txt": "1"})
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, task_id)
+        self.assertIn(f"Ждём: владельца — не завершена запись или откат: rollback {task_id}", self.run_cli("list"))
+
+    def test_list_shows_who_is_waited_for(self):
+        def shows(*texts):
+            out = self.run_cli("list")
+            for text in texts:
+                self.assertIn(text, out)
+        self.run_cli("doctor")
+        shows("Задач нет", "claude: unknown")
+        task_id = self.atm.create("Задача", project=self.project)
+        shows("круг 1 из 3, active", "Ждём: владельца — не назначена роль")
+        self.atm.assign(task_id, "claude")
+        shows("Ждём: claude — ждёт запуска: quota claude available")
+        self.atm.dispatch(task_id)
+        shows("paused (WAITING_FOR_QUOTA_POLICY)", "состояние квоты неизвестно", f"затем resume {task_id}")
+        self.quotas()
+        self.atm.resume(task_id)
+        shows(f"ждёт запуска: dispatch {task_id}")
+        self.atm.dispatch(task_id)
+        shows(f"попытка {task_id}.1", f"затем: result {task_id}")
+        for name in ("a.txt", "b.txt"):
+            (self.source / name).write_text("1", encoding="utf-8")
+        review_id = self.result(task_id, "р", self.source, ["a.txt", "b.txt"])
+        shows(f"Ждём: codex — ждёт запуска: dispatch {review_id}")
+        self.atm.dispatch(review_id)
+        shows(f"затем: review {review_id} --attempt N.M")
+        self.assertNotIn(f"--attempt {review_id}", self.run_cli("list") + self.run_cli("status", review_id))
+        self.review(review_id, "APPROVED", "т")
+        shows("Вердикт Codex: APPROVED (круг 1)", f"можно записать файлы: apply {task_id} --all")
+        files.apply(self.store, task_id, ["a.txt"])
+        shows(f"Записано в {self.project}: a.txt; осталось: b.txt", f"оставшиеся файлы: apply {task_id} --file b.txt")
+        self.assertNotIn("--all", self.run_cli("list"))
+        files.apply(self.store, task_id, ["b.txt"])
+        shows("Ждём: никого — работа одобрена, файлы записаны")
+        self.assertIn("Вердикт Codex: APPROVED", self.run_cli("status", task_id))
+
+    def test_history_is_complete_and_ordered(self):
+        task_id = self.approved({"a.txt": "1"})
+        files.apply(self.store, task_id)
+        files.rollback(self.store, task_id)
+        lines = self.run_cli("history", task_id).splitlines()
+        marks = ["-> queued", "queued -> running", "running -> completed", "получен вердикт", "запись в проект начата",
+                 "запись в проект завершена", "откат начат", "откат завершён"]
+        events = lines[1:-1]
+        self.assertEqual(len(events), len(self.store.events(task_id)))
+        self.assertEqual(len(events), len(marks))
+        for line, mark in zip(events, marks):
+            self.assertIn(mark, line)
+        self.assertIn("attempt: 1.1", events[1])
+        self.run_cli("history", 99, code=1)
+
+    def test_apply_and_rollback_messages(self):
+        task_id = self.approved({"a.txt": "1"}, "REJECTED")
+        self.assertIn("Предупреждение", self.run_cli("apply", task_id, "--all", code=1))
+        self.assertIn("Предупреждение", self.run_cli("apply", task_id, "--all", "--owner-decision", " ", code=1))
+        self.assertEqual(self.tree(), {})
+        self.assertIn(f"apply {task_id}", self.run_cli("apply", task_id + 1, "--all", code=1))
+        self.assertIn("без одобрения", self.run_cli("apply", task_id, "--all", "--owner-decision", "да"))
+        self.assertIn("рабочей задачи", self.run_cli("rollback", task_id + 1, code=1))
+        self.run_cli("rollback", task_id)
+        self.assertIn("уже отменены", self.run_cli("rollback", task_id, code=1))
+        self.assertIn(f"result {task_id + 2}", self.run_cli("apply", self.running(), "--all", code=1))
+        self.assertIn("не найдены", self.run_cli("result", task_id + 2, "--text-file", self.root / "нет.md", code=1))
+        (self.root / "cp.md").write_bytes("привет".encode("cp1251"))
+        self.assertIn("UTF-8", self.run_cli("result", task_id + 2, "--text-file", self.root / "cp.md", code=1))
+
+
+class Doctor(CliCase):
+    def test_owner_decisions_and_unfinished(self):
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        rejected = self.approved({"a.txt": "1"}, "REJECTED")
+        out = self.run_cli("doctor")
+        self.assertIn("claude: available", out)
+        self.assertIn(f"задача {rejected + 1} «Задача» — работа отклонена", out)
+        self.assertNotIn("записано в", out)
+        files.apply(self.store, rejected, owner_decision="да")
+        self.assertIn(f"записано в {self.project}: a.txt (все файлы)", self.run_cli("doctor"))
+        files.rollback(self.store, rejected)
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, rejected, owner_decision="да")
+        before = self.db.read_bytes()
+        self.assertIn(f"rollback {rejected}", self.run_cli("doctor", code=1))
+        self.assertEqual(self.db.read_bytes(), before)  # только смотрит
+        files.rollback(self.store, rejected)
+        self.run_cli("doctor")
+
+    def test_cycle_without_work_task(self):
+        """M3: пустой цикл и цикл без рабочей задачи попадают в отчёт, а не роняют его."""
+        self.quotas()
+        add = "INSERT INTO cycles (state, reason) VALUES ('needs_owner_decision', ?)"
+        empty = self.store.db.execute(add, ("пустой",)).lastrowid
+        lonely = self.store.db.execute(add, ("одно ревью",)).lastrowid
+        with self.store.transaction():
+            review_id = self.store.add_task(lonely, "review", "Ревью", "", "codex", 1)
+        for broken_reference in (False, True):
+            if broken_reference:
+                self.store.db.execute("PRAGMA foreign_keys = OFF")
+                self.store.db.execute("INSERT INTO task_files VALUES (77, 'a', x'00', '0')")
+            with self.subTest(broken_reference=broken_reference):
+                out = self.run_cli("doctor", code=1)
+                for text in ("ПОВРЕЖДЕНА", f"цикл {empty} (needs_owner_decision): в цикле нет ни одной задачи",
+                             f"цикл {lonely} (needs_owner_decision): в цикле нет рабочей задачи",
+                             "Незавершённые apply", "claude: available", f"цикл {empty} — пустой",
+                             f"задача {review_id} «Ревью» — одно ревью", "Итог: нужно вмешательство"):
+                    self.assertIn(text, out)
+                self.assertEqual("task_files" in out, broken_reference)
+        for command in (["list"], ["status", review_id]):
+            self.assertIn("ПОВРЕЖДЁН", self.run_cli(*command))
+
+    def test_unreadable_section_does_not_hide_others(self):
+        self.quotas()
+        self.store.db.execute("DROP TABLE apply_files")
+        self.store.db.execute("DROP TABLE applies")
+        out = self.run_cli("doctor", code=1)
+        self.assertIn("НЕ УДАЛОСЬ ПРОЧИТАТЬ", out)
+        self.assertIn("codex: available", out)
+        self.assertIn("needs_owner_decision", out)
+
+    def test_broken_references_and_damaged_file(self):
+        self.running()
+        self.store.db.execute("PRAGMA foreign_keys = OFF")
+        self.store.db.execute("INSERT INTO task_files VALUES (77, 'a', x'00', '0')")
+        out = self.run_cli("doctor", code=1)
+        self.assertIn("ПОВРЕЖДЕНА", out)
+        self.assertIn("task_files", out)
+        self.store.close()
+        data = bytearray(self.db.read_bytes())
+        data[4096:] = b"\xff" * (len(data) - 4096)
+        self.db.write_bytes(data)
+        self.run_cli("doctor", code=1)
 
 
 if __name__ == "__main__":

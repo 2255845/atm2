@@ -1,9 +1,9 @@
 """Правила работы: назначение, квоты, автоматический обмен Claude <-> Codex, лимит 3/3."""
 
-from pathlib import Path
-
+from . import briefs
 from . import files as project_files
-from .store import MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, now
+from .briefs import attempt_id
+from .store import MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, UsageError, now
 
 
 def _required(text, name):
@@ -16,11 +16,6 @@ def _choice(value, allowed, name):
     if value not in allowed:
         raise AtmError(f"{name}: недопустимое значение {value!r}. Варианты: {', '.join(allowed)}.")
     return value
-
-
-def attempt_id(task):
-    """Идентификатор запуска, например 3.2 — второй запуск задачи 3. None, если запусков не было."""
-    return f"{task['id']}.{task['attempt']}" if task["attempt"] else None
 
 
 class Orchestrator:
@@ -59,7 +54,7 @@ class Orchestrator:
                 (role, state, note, now()),
             )
 
-    def dispatch(self, task_id, out=None):
+    def dispatch(self, task_id, out=None, template=None):
         """Запускает задачу. Возвращает задание для агента или None, если её остановила квота."""
         with self.store.transaction():
             task = self.store.task(task_id)
@@ -79,7 +74,16 @@ class Orchestrator:
             self.store.change_status(task, "running", quota=state, observed_at=observed_at,
                                      attempt=attempt_id(self.store.task(task_id)))
             # Если папку записать не удалось, запуск не фиксируется.
-            return self.brief(task_id, out)
+            return self.brief(task_id, out, template)
+
+    @staticmethod
+    def _answer_attempt(attempt, text):
+        """Попытка из параметра или первой строки ответа. Если есть обе, они обязаны совпасть."""
+        written = briefs.attempt_from_answer(text)
+        if attempt and written and attempt != written:
+            raise AtmError(f"В --attempt указано {attempt}, а в первой строке ответа — попытка {written}. "
+                           "Ответ не принят: проверьте, что взяли нужный ответ.")
+        return attempt or written
 
     @staticmethod
     def _check_attempt(task, attempt):
@@ -90,8 +94,14 @@ class Orchestrator:
             )
 
     def result(self, task_id, attempt, text, source=None, paths=(), failed=False, allow_missing=False):
-        """Принимает итог работы. Возвращает номер автоматически созданного ревью или None."""
+        """Принимает итог работы. Возвращает номер автоматически созданного ревью или None.
+
+        Если attempt не задан, он берётся из первой строки ответа.
+        """
         text = _required(text, "Результат")
+        attempt = self._answer_attempt(attempt, text)
+        if not attempt:
+            raise UsageError("В первой строке ответа нет попытки вида «Попытка: 1.1». Укажите её: --attempt N.M.")
         paths = project_files.clean_paths(paths)
         if paths and not source:
             raise AtmError("Для файлов результата укажите папку, из которой их взять: --source ПАПКА.")
@@ -136,6 +146,7 @@ class Orchestrator:
         verdict = " ".join(verdict.upper().replace("_", " ").replace("-", " ").split())
         _choice(verdict, VERDICTS, "Вердикт")
         text = _required(text, "Ревью")
+        self._answer_attempt(attempt, text)
         with self.store.transaction():
             task = self.store.task(task_id)
             if task["kind"] == "work":  # можно назвать и саму задачу Claude
@@ -184,60 +195,6 @@ class Orchestrator:
             "SELECT * FROM tasks WHERE cycle_id = ? AND kind = ? AND cycle_count = ?", (cycle_id, kind, number)
         ).fetchone()
 
-    # --- задание для агента ---
-
-    def brief(self, task_id, out=None):
-        """Полный текст задания. С out кладёт brief.md и файлы в новую или пустую папку."""
-        task = self.store.task(task_id)
-        cycle = self.store.cycle(task["cycle_id"])
-        review = task["kind"] == "review"
-        number = task["cycle_count"]
-        history = [row for row in self.store.tasks(task["cycle_id"]) if row["id"] < task["id"]]
-        lines = [
-            f"# {'Ревью' if review else 'Задание'} {task_id}: {task['title']}",
-            "",
-            f"Исполнитель: {task['role'] or 'не назначен'}. Круг {number} из {MAX_ROUNDS}.",
-            f"Попытка: {attempt_id(task) or 'ещё не запущена'}",
-        ]
-        if cycle["project"]:
-            lines.append(f"Проект: {cycle['project']}")
-        lines += ["", "## Постановка", "", task["description"] or "(описания нет)", ""]
-        for row in history:
-            if row["kind"] == "work":
-                lines += [f"## Результат Claude, круг {row['cycle_count']}", "", row["result"], ""]
-            else:
-                lines += [f"## Ревью Codex, круг {row['cycle_count']}: {row['review_verdict']}", "", row["result"], ""]
-        works = [row for row in history if row["kind"] == "work"]
-        files = self.store.files(works[-1]["id"]) if works else []
-        if files:
-            lines += [f"## Файлы результата, круг {works[-1]['cycle_count']}", ""]
-            lines += [f"- {row['path']} (SHA-256 {row['sha256']})" for row in files]
-            lines += ["", "Файлы лежат в папке files рядом с этим заданием." if out else
-                      f"Выгрузить файлы: status {task_id} --brief --out ПАПКА", ""]
-        lines += ["## Что сделать", "", "Начни ответ со строки «Попытка: ...» из начала этого задания."]
-        if review:
-            lines += [
-                "Проверь результат последнего круга по постановке. Код не меняй. Для замечаний укажи уровень"
-                " (Critical / High / Medium / Low) и доказательства.",
-                f"Итог — один вердикт: {' / '.join(VERDICTS)}.",
-            ]
-        else:
-            if number > 1:
-                lines.append("Исправь подтверждённые замечания последнего ревью.")
-            lines += [
-                "Выполни постановку в её границах. Не делай commit, push и merge, не пиши прямо в проект:"
-                " подготовь файлы в отдельной папке.",
-                "В итоге опиши, что сделано, что проверено и какие ограничения остались, и перечисли все файлы"
-                " результата.",
-            ]
-        text = "\n".join(lines) + "\n"
-        if out:
-            root = Path(out).resolve()
-            if root.exists() and (not root.is_dir() or any(root.iterdir())):
-                raise AtmError(f"{root} уже существует и не пуста. Укажите новую папку.")
-            root.mkdir(parents=True, exist_ok=True)
-            if files:
-                (root / "files").mkdir()
-                project_files.export(files, root / "files")
-            (root / "brief.md").write_text(text, encoding="utf-8")
-        return text
+    def brief(self, task_id, out=None, template=None):
+        """Полный текст задания. С out кладёт его и материалы прошлой работы в новую или пустую папку."""
+        return briefs.build(self.store, task_id, out, template)

@@ -11,6 +11,10 @@ class AtmError(Exception):
     """Отказ с понятным пользователю объяснением."""
 
 
+class UsageError(AtmError):
+    """В команде не хватает параметра."""
+
+
 APPLICATION_ID = 0x41544D4C  # "ATML"
 SCHEMA_VERSION = 2
 MAX_ROUNDS = 3

@@ -118,17 +118,31 @@ def export(files, out):
 # --- Apply / rollback ---
 
 
+def approved(task):
+    return (task["review_verdict"] or "").startswith("APPROVED")
+
+
 def apply(store, task_id, paths=None, project=None, owner_decision=None):
     """Записывает выбранные файлы результата (paths=None — все). Возвращает (номер, папка, файлы)."""
     with store.transaction():
         task = store.task(task_id)
         cycle = store.cycle(task["cycle_id"])
-        if task["kind"] != "work" or task["status"] != "completed":
-            raise AtmError("Apply возможен только для завершённой рабочей задачи (не для ревью).")
-        if not (task["review_verdict"] or "").startswith("APPROVED") and not owner_decision:
+        if task["kind"] == "review":
+            work = store.db.execute(
+                "SELECT id FROM tasks WHERE cycle_id = ? AND kind = 'work' AND cycle_count = ?",
+                (task["cycle_id"], task["cycle_count"]),
+            ).fetchone()
+            raise AtmError(f"Задача {task_id} — ревью, файлов у неё нет. Файлы у рабочей задачи: apply {work['id']}.")
+        if task["status"] != "completed":
+            hint = f" Сначала запишите ответ агента: result {task_id}." if task["status"] == "running" else ""
+            raise AtmError(f"Apply возможен только для завершённой задачи, а задача {task_id} сейчас "
+                           f"{task['status']}.{hint}")
+        owner_decision = (owner_decision or "").strip() or None
+        if not approved(task) and not owner_decision:
             raise AtmError(
-                f"Задача {task_id} не одобрена ревью (вердикт: {task['review_verdict'] or 'нет'}). "
-                "Владелец может разрешить запись явно: --owner-decision \"причина\"."
+                f"Предупреждение: задача {task_id} не одобрена Codex (вердикт: {task['review_verdict'] or 'нет'}). "
+                "В проект ничего не записано. Дождитесь одобрения или, если владелец принимает работу как есть, "
+                "добавьте --owner-decision \"причина\"."
             )
         requested = str(folder(project)) if project else None
         if cycle["project"] and requested and not same_path(cycle["project"], requested):
@@ -141,7 +155,8 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
         chosen = list(available) if paths is None else clean_paths(paths)
         unknown = [path for path in chosen if path not in available]
         if unknown:
-            raise AtmError(f"Этих файлов нет в результате задачи {task_id}: {', '.join(unknown)}.")
+            raise AtmError(f"Этих файлов нет в результате задачи {task_id}: {', '.join(unknown)}. "
+                           f"Есть: {', '.join(available) or 'ни одного'}.")
         if not chosen:
             raise AtmError(f"В результате задачи {task_id} нет файлов.")
         for row in unfinished(store):
@@ -206,12 +221,17 @@ def unfinished(store):
 
 def rollback(store, task_id):
     """Отменяет последнюю неотменённую запись задачи. Возвращает (номер, папка, файлы)."""
-    store.task(task_id)
+    task = store.task(task_id)
     row = store.db.execute(
         "SELECT * FROM applies WHERE task_id = ? AND state <> 'rolled_back' ORDER BY id DESC", (task_id,)
     ).fetchone()
     if row is None:
-        raise AtmError(f"У задачи {task_id} нет записи, которую можно отменить.")
+        hint = ""
+        if task["kind"] == "review":
+            hint = " Это ревью: укажите номер рабочей задачи."
+        elif store.db.execute("SELECT 1 FROM applies WHERE task_id = ?", (task_id,)).fetchone():
+            hint = " Все её записи уже отменены."
+        raise AtmError(f"У задачи {task_id} нет записи, которую можно отменить.{hint}")
     newer = store.db.execute(
         "SELECT a.task_id, a.project, f.path FROM applies a JOIN apply_files f ON f.apply_id = a.id"
         " WHERE a.id > ? AND a.state <> 'rolled_back' ORDER BY a.id DESC",
@@ -248,7 +268,9 @@ def _undo(store, apply_id):
             changed.append(row["path"])
     if changed:
         raise AtmError(
-            f"После записи файлы изменены или удалены: {', '.join(changed)}. Откат не выполнен, файлы не тронуты."
+            f"После записи файлы изменены или удалены: {', '.join(changed)}. Откат не выполнен, файлы не тронуты. "
+            "Чтобы откатить, сохраните свои правки отдельно, верните этим файлам содержимое, записанное apply, "
+            "и повторите команду."
         )
     if record["rollback_started_at"] is None:
         with store.transaction():

@@ -6,9 +6,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from . import files
-from .orchestrator import Orchestrator, attempt_id
-from .store import MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, AtmError, Store
+from . import files, views
+from .briefs import attempt_from_answer, attempt_id
+from .orchestrator import Orchestrator
+from .store import PAUSE_REASONS, QUOTA_STATES, ROLES, AtmError, Store, UsageError
 
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "atm.db"
 PAUSED_BY_QUOTA = 3
@@ -38,10 +39,17 @@ def _parser():
     sub.add_argument("--role", choices=ROLES)
     sub.add_argument("--project", metavar="ПАПКА", help="единственный проект, куда разрешён apply")
 
-    sub = command("status", "список задач или подробности одной", with_id=False, aliases=["list"])
+    def brief_options(sub, out):
+        sub.add_argument("--out", metavar="ПАПКА", help=out)
+        sub.add_argument("--template", metavar="ФАЙЛ", help="свой шаблон задания вместо встроенного")
+
+    sub = command("status", "сводка по циклам и квотам или подробности одной задачи", with_id=False, aliases=["list"])
     sub.add_argument("id", type=int, nargs="?", help="номер задачи")
     sub.add_argument("--brief", action="store_true", help="показать задание для агента")
-    sub.add_argument("--out", metavar="ПАПКА", help="вместе с --brief: выгрузить задание и файлы")
+    brief_options(sub, "вместе с --brief: выгрузить задание и файлы")
+
+    command("history", "полный журнал событий задачи")
+    command("doctor", "проверить базу, незавершённые записи, квоты и решения, которых ждут от владельца", with_id=False)
 
     sub = command("quota", "показать или записать наблюдение квоты", with_id=False)
     sub.add_argument("role", nargs="?", choices=ROLES)
@@ -49,16 +57,16 @@ def _parser():
     sub.add_argument("--note", default="", help="примечание, например время сброса")
 
     command("assign", "назначить роль").add_argument("role", choices=ROLES)
-    command("dispatch", "запустить задачу и получить задание для агента").add_argument(
-        "--out", metavar="ПАПКА", help="выгрузить задание и файлы в новую папку"
-    )
+    brief_options(command("dispatch", "запустить задачу и получить задание для агента"),
+                  "выгрузить задание и файлы в новую папку")
 
-    def attempt_option(sub):
-        sub.add_argument("--attempt", required=True, metavar="N.M",
-                         help="попытка, к которой относится ответ: строка «Попытка» в задании")
+    def attempt_option(sub, required):
+        sub.add_argument("--attempt", required=required, metavar="N.M",
+                         help="попытка, к которой относится ответ: строка «Попытка» в ответе агента"
+                         + ("" if required else "; нужна, если в первой строке ответа её нет"))
 
     sub = command("result", "записать результат; ревью Codex создаётся само")
-    attempt_option(sub)
+    attempt_option(sub, required=False)
     text_options(sub, "итог работы")
     sub.add_argument("--source", metavar="ПАПКА", help="папка с подготовленными файлами")
     sub.add_argument("--file", action="append", default=[], metavar="ПУТЬ", help="файл результата, можно повторять")
@@ -66,7 +74,7 @@ def _parser():
     sub.add_argument("--allow-missing", action="store_true", help="разрешить не повторять файлы прошлого круга")
 
     sub = command("review", "записать вердикт Codex; он возвращается в задачу сам")
-    attempt_option(sub)
+    attempt_option(sub, required=True)
     sub.add_argument("--verdict", required=True,
                      help="APPROVED, APPROVED_WITH_NOTES, CHANGES_REQUIRED или REJECTED")
     text_options(sub, "замечания и доказательства")
@@ -92,43 +100,18 @@ def _text(args):
     return data.decode("utf-8-sig")
 
 
-def _print_list(store):
-    rows = store.tasks()
-    if not rows:
-        print("Задач нет.")
-    for row in rows:
-        kind = "ревью" if row["kind"] == "review" else "работа"
-        status = row["status"] + (f" ({row['pause_reason']})" if row["pause_reason"] else "")
-        extra = f" | {row['review_verdict']}" if row["review_verdict"] else ""
-        print(f"{row['id']:>4} | {row['role'] or '-':6} | {kind} {row['cycle_count']}/{MAX_ROUNDS} | "
-              f"{status}{extra} | {row['title']}")
-    stopped = store.db.execute(
-        "SELECT c.reason, max(t.id) AS id, min(t.title) AS title FROM cycles c JOIN tasks t ON t.cycle_id = c.id"
-        " WHERE c.state = 'needs_owner_decision' GROUP BY c.id"
-    ).fetchall()
-    for row in files.unfinished(store):
-        print(f"Не завершена запись или откат в {row['project']}: выполните rollback {row['task_id']}")
-    for row in stopped:
-        print(f"needs_owner_decision: задача {row['id']} «{row['title']}» — {row['reason']}")
-
-
-def _print_task(store, task_id):
-    task = store.task(task_id)
-    cycle = store.cycle(task["cycle_id"])
-    for name in ("id", "title", "description", "role", "status", "pause_reason", "result", "review_verdict",
-                 "cycle_count", "created_at", "updated_at"):
-        print(f"{name}: {task[name] if task[name] is not None else '-'}")
-    print(f"попытка: {attempt_id(task) or '-'}")
-    print(f"цикл: {cycle['state']}{' — ' + cycle['reason'] if cycle['reason'] else ''}")
-    print("задачи цикла: " + ", ".join(
-        f"{row['id']} ({row['role'] or '-'}, {row['status']})" for row in store.tasks(cycle["id"])))
-    print(f"проект: {cycle['project'] or '-'}")
-    for row in store.files(task_id):
-        print(f"файл: {row['path']} ({len(row['content'])} байт)")
-    print("журнал:")
-    for row in store.events(task_id):
-        change = f" {row['from_status'] or '-'} -> {row['to_status']}" if row["to_status"] else ""
-        print(f"  {row['at']} {row['type']}{change} {row['details']}")
+def _print_brief(store, args, brief):
+    """В stdout идёт только текст задания, пояснения оператору — в stderr."""
+    print("----- Задание для агента: скопируйте текст ниже -----", file=sys.stderr, flush=True)
+    print(brief, end="", flush=True)
+    print("----- Конец задания -----", file=sys.stderr)
+    if args.out:
+        root = Path(args.out).resolve()
+        print(f"Папка для агента: {root}\nВ ней: {', '.join(sorted(path.name for path in root.iterdir()))}",
+              file=sys.stderr)
+    elif store.task(args.id)["kind"] == "review" or store.task(args.id)["cycle_count"] > 1:
+        print(f"Файлы результата, если они есть, выгрузит команда: status {args.id} --brief --out ПАПКА",
+              file=sys.stderr)
 
 
 def _run(args):
@@ -141,41 +124,48 @@ def _run(args):
             print(f"Создана задача {task_id}.")
         elif name in ("status", "list"):
             if args.id is None:
-                if args.brief or args.out:
-                    raise AtmError("Для --brief и --out нужен номер задачи.")
-                _print_list(store)
+                if args.brief or args.out or args.template:
+                    raise AtmError("Для --brief, --out и --template нужен номер задачи.")
+                print("\n".join(views.overview(store)))
             elif args.brief:
-                print(atm.brief(args.id, args.out), end="")
-            elif args.out:
-                raise AtmError("--out работает только вместе с --brief.")
+                _print_brief(store, args, atm.brief(args.id, args.out, args.template))
+            elif args.out or args.template:
+                raise AtmError("--out и --template работают только вместе с --brief.")
             else:
-                _print_task(store, args.id)
+                print("\n".join(views.details(store, args.id)))
+        elif name == "history":
+            print("\n".join(views.history(store, args.id)))
+        elif name == "doctor":
+            lines, failed = views.doctor(store)
+            print("\n".join(lines))
+            return int(failed)
         elif name == "quota":
             if args.role and not args.state:
                 raise AtmError("Укажите состояние квоты: " + ", ".join(QUOTA_STATES) + ".")
             if args.role:
                 atm.set_quota(args.role, args.state, args.note)
             for role in ROLES:
-                row = store.quota(role)
-                print(f"{role}: {row['state']}, наблюдение {row['observed_at']} {row['note']}".rstrip() if row
-                      else f"{role}: unknown, наблюдений нет")
+                print(views.quota_text(store, role))
         elif name == "assign":
             atm.assign(args.id, args.role)
             print(f"Задача {args.id} назначена: {args.role}.")
         elif name == "dispatch":
-            brief = atm.dispatch(args.id, args.out)
+            brief = atm.dispatch(args.id, args.out, args.template)
             if brief is None:
                 task = store.task(args.id)
                 print(f"Задача {args.id} не запущена: квота {task['role']} не available, статус paused "
                       f"({task['pause_reason']}).\nКогда квота появится: quota {task['role']} available, "
                       f"затем resume {args.id} и dispatch {args.id}.")
                 return PAUSED_BY_QUOTA
-            print(brief, end="")
-            print(f"--- Задача {args.id} запущена (running), попытка {attempt_id(store.task(args.id))}."
-                  + (f" Задание и файлы: {Path(args.out).resolve()}" if args.out else ""))
+            _print_brief(store, args, brief)
+            print(f"Задача {args.id} запущена (running), попытка {attempt_id(store.task(args.id))}.\n"
+                  f"Ждём: {views.waiting(store, store.task(args.id)['cycle_id'])}", file=sys.stderr)
         elif name == "result":
-            review_id = atm.result(args.id, args.attempt, _text(args), args.source, args.file, args.failed,
+            text = _text(args)
+            review_id = atm.result(args.id, args.attempt, text, args.source, args.file, args.failed,
                                    args.allow_missing)
+            if not args.attempt:
+                print(f"Попытка {attempt_from_answer(text)} взята из первой строки ответа.")
             print(f"Результат задачи {args.id} записан." + (f" Codex поставлено ревью {review_id}." if review_id else ""))
             _print_cycle(store, args.id)
         elif name == "review":
@@ -185,6 +175,8 @@ def _run(args):
         elif name == "apply":
             number, root, paths = files.apply(store, args.id, None if args.all else args.file, args.project,
                                               args.owner_decision)
+            if not files.approved(store.task(args.id)):
+                print("Внимание: записано без одобрения Codex, по решению владельца.")
             print(f"Запись {number} в {root}: {', '.join(paths)}. Отмена: rollback {args.id}.")
         elif name == "rollback":
             number, root, paths = files.rollback(store, args.id)
@@ -199,9 +191,22 @@ def _run(args):
 
 
 def _print_cycle(store, task_id):
-    cycle = store.cycle(store.task(task_id)["cycle_id"])
-    if cycle["state"] != "active":
-        print(f"Цикл: {cycle['state']}{' — ' + cycle['reason'] if cycle['reason'] else ''}.")
+    print("\n".join(views.summary(store, store.task(task_id)["cycle_id"])))
+
+
+def _explain(error):
+    """Системная ошибка понятными словами; подробности остаются в скобках."""
+    if isinstance(error, AtmError):
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return f"Файл или папка не найдены: {error.filename} ({error})"
+    if isinstance(error, PermissionError):
+        return f"Нет доступа: {error.filename}. Возможно, файл открыт в другой программе ({error})"
+    if isinstance(error, UnicodeError):
+        return f"Текст должен быть в кодировке UTF-8 ({error})"
+    if isinstance(error, sqlite3.OperationalError) and "locked" in str(error):
+        return f"База занята другой командой ATM-Lite. Дождитесь её завершения и повторите ({error})"
+    return str(error)
 
 
 def main(argv=None):
@@ -212,5 +217,5 @@ def main(argv=None):
     try:
         return _run(args)
     except (AtmError, OSError, UnicodeError, sqlite3.Error) as error:
-        print(f"Ошибка: {error}", file=sys.stderr)
-        return 1
+        print(f"Ошибка: {_explain(error)}", file=sys.stderr)
+        return 2 if isinstance(error, UsageError) else 1

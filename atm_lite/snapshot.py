@@ -7,11 +7,13 @@ tasks/<номер>/files/...       файлы результата
 """
 
 import json
+import os
 import re
 import sqlite3
+from pathlib import Path
 
 from . import files as project_files
-from .store import AtmError, closed_by_owner, now
+from .store import PAUSE_REASONS, ROLES, TRANSITIONS, VERDICTS, AtmError, closed_by_owner, now
 
 FORMAT = "atm-lite-snapshot"
 VERSION = 1
@@ -26,11 +28,84 @@ _TASK = {
 _SUMS = {"description_sha256": _TEXT, "result_sha256": _OPTIONAL, "files": (list,)}
 _FILE = {"path": _TEXT, "sha256": _TEXT}
 _EVENT = {"at": _TEXT, "type": _TEXT, "from_status": _OPTIONAL, "to_status": _OPTIONAL}
-_MAX_ATTEMPT = 1_000_000
+_CHOICES = {"kind": ("work", "review"), "role": (None, *ROLES), "status": tuple(TRANSITIONS),
+            "pause_reason": (None, *PAUSE_REASONS), "review_verdict": (None, *VERDICTS)}
 
 
-def _problem(cycle, tasks):
-    """Чем цикл отличается от того, что создают команды ATM-Lite; None, если ничем."""
+def _problem(cycle, tasks, events):
+    """Чем снимок отличается от того, что создают команды ATM-Lite; None, если ничем."""
+    return (_task_problem(tasks) or _cycle_problem(cycle, tasks)
+            or next(filter(None, (_history_problem(task, events) for task in tasks)), None)
+            or _decision_problem(cycle, events))
+
+
+def _task_problem(tasks):
+    """Те же ограничения, что и в самой базе: негодное значение должно быть отклонено до её открытия."""
+    for task in tasks:
+        name = f"задача {task['id']}"
+        for field, allowed in _CHOICES.items():
+            if task[field] not in allowed:
+                return f"{name}: недопустимое значение {field}: {task[field]!r}"
+        if not task["title"].strip():
+            return f"{name}: пустое название"
+        if (task["status"] == "paused") != (task["pause_reason"] is not None):
+            return f"{name}: причина паузы не соответствует статусу"
+        if task["status"] == "completed" and task["result_sha256"] is None:
+            return f"{name}: нет ответа у завершённой задачи"
+        if task["role"] != ("codex" if task["kind"] == "review" else "claude") and (
+                task["kind"] == "review" or len(tasks) > 1):
+            return f"{name}: роль не соответствует виду задачи"
+    return None
+
+
+def _history_problem(task, events):
+    """Журнал задачи обязан объяснять её статус, попытки, файлы и вердикт."""
+    name = f"задача {task['id']}"
+    events = [event for event in events if event["task_id"] == task["id"]]
+    steps = [event for event in events if event["type"] == "status"]
+    if not steps:
+        return f"{name}: в журнале нет её истории"
+    status = None
+    for step in steps:
+        allowed = TRANSITIONS[status] if status else ("queued",)
+        if step["from_status"] != status or step["to_status"] not in allowed:
+            return (f"{name}: в журнале пропущен или нарушен переход "
+                    f"({step['from_status'] or '-'} -> {step['to_status'] or '-'} после {status or 'создания'})")
+        status = step["to_status"]
+    if status != task["status"]:
+        return f"{name}: последний статус в журнале {status}, а у задачи {task['status']}"
+    details = steps[-1]["details"]
+    if details.get("pause_reason") != task["pause_reason"]:
+        return f"{name}: причина паузы не совпадает с журналом"
+    if sum(step["to_status"] == "running" for step in steps) != task["attempt"]:
+        return f"{name}: число попыток не совпадает с журналом"
+
+    logged = details.get("files", [])
+    if not isinstance(logged, list) or not all(isinstance(path, str) for path in logged):
+        return f"{name}: в журнале неверный список файлов"
+    listed = [item["path"] for item in task["files"]]
+    for paths, others, text in ((logged, listed, "есть в журнале завершения, но нет в списке файлов результата"),
+                                (listed, logged, "есть в списке файлов результата, но нет в журнале завершения")):
+        extra = sorted(set(paths) - set(others))
+        if extra:
+            return f"{name}: {', '.join(extra)} — {text}"
+
+    received = [event["details"].get("verdict") for event in events if event["type"] == "verdict_received"]
+    if task["kind"] == "review":
+        received.append(details.get("verdict"))
+    if received != ([] if task["kind"] == "work" and task["review_verdict"] is None else [task["review_verdict"]]):
+        return f"{name}: вердикт не совпадает с журналом"
+    return None
+
+
+def _decision_problem(cycle, events):
+    states = [event["details"].get("state") for event in events if event["type"] in ("cycle", "closed")]
+    if (states[-1] if states else "active") != cycle["state"]:
+        return "состояние цикла не совпадает с журналом"
+    return None
+
+
+def _cycle_problem(cycle, tasks):
     order = [("review" if index % 2 else "work", index // 2 + 1) for index in range(len(tasks))]
     if not tasks or [(task["kind"], task["cycle_count"]) for task in tasks] != order:
         return "нарушен порядок кругов"
@@ -63,10 +138,9 @@ def export(store, task_id, out):
     contents = {}
     with store.transaction():  # всё читается одним согласованным состоянием
         cycle = store.cycle(store.task(task_id)["cycle_id"])
-        tasks = cycle and store.tasks(cycle["id"])
-        problem = _problem(cycle, tasks) if cycle else "нет записи о цикле"
-        if problem:
-            raise AtmError(f"Цикл задачи {task_id} повреждён: {problem}. Выполните doctor.")
+        if cycle is None:
+            raise AtmError(f"Цикл задачи {task_id} повреждён: нет записи о цикле. Выполните doctor.")
+        tasks = store.tasks(cycle["id"])
         numbers = [task["id"] for task in tasks]
         for row in project_files.unfinished(store):
             if row["task_id"] in numbers:
@@ -100,11 +174,23 @@ def export(store, task_id, out):
             "events": [{"task_id": row["task_id"], **{name: row[name] for name in _EVENT},
                         "details": json.loads(row["details"])} for row in events],
         }
+    problem = _problem(index["cycle"], index["tasks"], index["events"])
+    if problem:
+        raise AtmError(f"Цикл задачи {task_id} повреждён: {problem}. Снимок не создан.")
+    contents[INDEX] = json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8")  # последним: см. ниже
+    for path, data in contents.items():
+        if len(data) > project_files.MAX_FILE_BYTES:  # import читает файлы с тем же пределом
+            raise AtmError(f"{path} займёт {len(data)} байт, а в снимке допустимо не больше "
+                           f"{project_files.MAX_FILE_BYTES} на файл. Снимок не создан.")
     root = project_files.new_folder(out)
+    # Оглавление пишется последним: недописанную папку import не примет.
     for path, data in contents.items():
         project_files.write(root, path, data)
-    # Последним: недописанную папку import не примет.
-    project_files.write(root, INDEX, json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8"))
+    try:
+        load(root)  # успех означает, что снимок действительно можно загрузить
+    except (AtmError, OSError) as error:
+        (root / INDEX).unlink(missing_ok=True)
+        raise AtmError(f"Выгруженный снимок не прошёл проверку: {error} Папка {root} непригодна.") from error
     return root, numbers
 
 
@@ -114,6 +200,18 @@ def _check(record, fields, what):
     for name, types in fields.items():
         if name not in record or not isinstance(record[name], types) or isinstance(record[name], bool):
             raise AtmError(f"Снимок повреждён: {what}, поле {name} отсутствует или имеет неверный тип.")
+
+
+def _check_folder(root, expected):
+    """Состав папки tasks обязан совпадать с оглавлением: лишний файл — признак того, что запись о нём потеряна."""
+    def failed(error):
+        raise error
+    for folder, _, names in os.walk(root / "tasks", onerror=failed):
+        for name in names:
+            path = Path(folder, name).relative_to(root).as_posix()
+            # Регистр не важен: Windows объединяет папки Src и src.
+            if path.casefold() not in expected:
+                raise AtmError(f"Снимок повреждён: файл {path} лежит в папке, но в {INDEX} его нет.")
 
 
 def _content(root, path, checksum):
@@ -133,6 +231,7 @@ def load(source):
         raise AtmError(f"В папке {root} нет {INDEX}: это не снимок ATM-Lite или выгрузка была прервана.")
     try:
         index = json.loads(data.decode("utf-8-sig"))
+        json.dumps(index, ensure_ascii=False).encode("utf-8")  # отсекает строки, которые нельзя записать в базу
     except (ValueError, RecursionError) as error:
         raise AtmError(f"Снимок повреждён: {INDEX} не читается ({error}).") from error
     if not isinstance(index, dict) or index.get("format") != FORMAT:
@@ -143,13 +242,8 @@ def load(source):
     _check(index["cycle"], _CYCLE, "цикл")
     for task in index["tasks"]:
         _check(task, {**_TASK, **_SUMS}, "задача")
-        if not task["title"].strip() or not 0 <= task["attempt"] <= _MAX_ATTEMPT:
-            raise AtmError(f"Снимок повреждён: задача {task['id']}, неверное название или номер попытки.")
         for item in task["files"]:
             _check(item, _FILE, f"файл задачи {task['id']}")
-    problem = _problem(index["cycle"], index["tasks"])
-    if problem:
-        raise AtmError(f"Снимок повреждён: {problem}.")
     numbers = {task["id"] for task in index["tasks"]}
     if len(numbers) != len(index["tasks"]):
         raise AtmError("Снимок повреждён: номера задач повторяются.")
@@ -157,6 +251,10 @@ def load(source):
         _check(event, {"task_id": _NUMBER, **_EVENT, "details": (dict,)}, "событие журнала")
         if event["task_id"] not in numbers:
             raise AtmError(f"Снимок повреждён: событие журнала относится к неизвестной задаче {event['task_id']}.")
+    problem = _problem(index["cycle"], index["tasks"], index["events"])
+    if problem:
+        raise AtmError(f"Снимок повреждён: {problem}. Ничего не загружено.")
+    expected = set()
     for task in index["tasks"]:
         base = f"tasks/{task['id']}"
         task["description"] = _content(root, f"{base}/description.md", task["description_sha256"]).decode("utf-8")
@@ -165,6 +263,9 @@ def load(source):
         paths = project_files.clean_paths(item["path"] for item in task["files"])
         task["contents"] = [(path, _content(root, f"{base}/files/{path}", item["sha256"]), item["sha256"])
                             for path, item in zip(paths, task["files"])]
+        texts = ["description.md"] + ([] if task["result"] is None else ["result.md"])
+        expected |= {f"{base}/{name}".casefold() for name in texts + [f"files/{path}" for path in paths]}
+    _check_folder(root, expected)
     return index
 
 

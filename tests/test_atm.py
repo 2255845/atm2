@@ -1189,6 +1189,8 @@ class Snapshot(CliCase):
         snapshot.export(self.other(), 1, self.root / "again")
         first, second = (snapshot.load(path) for path in (self.out, self.root / "again"))
         self.assertEqual([task["contents"] for task in first["tasks"]], [task["contents"] for task in second["tasks"]])
+        # Номера в журнале остались от первой базы, и это не мешает второму переносу.
+        self.assertEqual(snapshot.restore(self.other(), second), {1: 5, 2: 6, 3: 7, 4: 8})
 
     def test_every_state_and_work_goes_on(self):
         self.quotas()
@@ -1229,6 +1231,7 @@ class Snapshot(CliCase):
                 task, copy = self.store.task(task_id), store.task(ids[task_id])
                 self.assertEqual(copy["status"], "paused" if task_id == running else task["status"])
                 self.assertEqual(store.cycle(copy["cycle_id"])["state"], self.cycle(task_id)["state"])
+                snapshot.export(store, copy["id"], self.root / f"again{task_id}")  # и переносится дальше
 
         def reason(task_id):
             return store.cycle(store.task(ids[task_id])["cycle_id"])["reason"]
@@ -1331,6 +1334,162 @@ class Snapshot(CliCase):
         self.out.mkdir()
         self.load(code=1)
         self.assertFalse(self.other_db.exists())
+
+    def edited(self):
+        """Снимок одобренной задачи 1 с файлами a и b; возвращает функцию, которая правит оглавление заново."""
+        self.run_cli("export", self.approved({"a": "1", "b": "2"}) + 1, "--out", self.out)
+        path = self.out / snapshot.INDEX
+        good = path.read_text(encoding="utf-8")
+
+        def edit(change):
+            index = json.loads(good)
+            change(index)
+            path.write_text(json.dumps(index), encoding="utf-8")
+        return edit
+
+    def refused(self, *texts):
+        """Отказ не создаёт базу, а в существующей не меняет ни одной строки."""
+        self.assertFalse(self.other_db.exists())
+        out = self.load(code=1)
+        self.assertFalse(self.other_db.exists())
+        before = list(self.store.db.iterdump())
+        self.load(db=self.db, code=1)
+        self.assertEqual(list(self.store.db.iterdump()), before)
+        for text in texts:
+            self.assertIn(text, out)
+
+    def test_lost_result_file_is_refused(self):
+        """H1: одобрение не переносится на неполный набор файлов."""
+        edit = self.edited()
+        edit(lambda i: i["tasks"][0]["files"].pop(1))
+        self.refused("задача 1", "b — есть в журнале завершения, но нет в списке")
+
+        def completed(index):
+            return next(event["details"] for event in index["events"] if event["to_status"] == "completed")
+        edit(lambda i: completed(i)["files"].remove("b"))
+        self.refused("задача 1", "b — есть в списке файлов результата, но нет в журнале")
+
+        def both(index):
+            index["tasks"][0]["files"].pop(1)
+            completed(index)["files"].remove("b")
+        edit(both)
+        self.refused("tasks/1/files/b", "в snapshot.json его нет")
+        for bad in (None, "ab", [1]):
+            edit(lambda i: completed(i).update(files=bad))
+            self.refused("неверный список файлов")
+        edit(lambda i: None)
+        extra = self.out / "tasks" / "1" / "files" / "лишний"
+        extra.write_text("x", encoding="utf-8")
+        self.refused("tasks/1/files/лишний")
+        extra.unlink()
+        self.load()
+
+    def test_incomplete_history_is_refused(self):
+        """M1: журнал обязан объяснять статус, попытки и вердикт каждой задачи."""
+        edit = self.edited()
+
+        def drop(condition):
+            return lambda i: i.update(events=[event for event in i["events"] if not condition(event)])
+        for name, condition, text in (
+            ("пусто", lambda e: True, "задача 1: в журнале нет её истории"),
+            ("одна задача", lambda e: e["task_id"] == 2, "задача 2: в журнале нет её истории"),
+            ("создание", lambda e: e["task_id"] == 1 and e["to_status"] == "queued", "нарушен переход"),
+            ("запуск", lambda e: e["task_id"] == 1 and e["to_status"] == "running", "нарушен переход"),
+            ("завершение", lambda e: e["task_id"] == 1 and e["to_status"] == "completed", "последний статус в журнале running"),
+            ("завершение ревью", lambda e: e["task_id"] == 2 and e["to_status"] == "completed", "задача 2: последний статус"),
+            ("вердикт", lambda e: e["type"] == "verdict_received", "задача 1: вердикт не совпадает"),
+            ("итог цикла", lambda e: e["type"] == "cycle", "состояние цикла не совпадает с журналом"),
+        ):
+            with self.subTest(name):
+                edit(drop(condition))
+                self.refused(text)
+        for name, change, text in (
+            ("попытки", lambda i: i["tasks"][0].update(attempt=2), "число попыток"),
+            ("порядок", lambda i: i["events"].reverse(), "нарушен переход"),
+            ("другой вердикт", lambda i: [t.update(review_verdict="APPROVED WITH NOTES") for t in i["tasks"]], "вердикт"),
+        ):
+            with self.subTest(name):
+                edit(change)
+                self.refused(text)
+        edit(lambda i: None)
+        self.load()
+
+    def test_paused_reason_matches_history(self):
+        task_id = self.running()
+        self.atm.pause(task_id, "CONFIRMED_EXHAUSTED")
+        self.run_cli("export", task_id, "--out", self.out)
+        path = self.out / snapshot.INDEX
+        index = json.loads(path.read_text(encoding="utf-8"))
+        index["tasks"][0]["pause_reason"] = "OWNER"
+        path.write_text(json.dumps(index), encoding="utf-8")
+        self.refused("причина паузы не совпадает с журналом")
+
+    def test_wrong_values_are_refused_before_database_is_created(self):
+        """L1: перечисления и прочие ограничения базы проверяются до её открытия."""
+        edit = self.edited()
+        for field in ("role", "status", "pause_reason", "review_verdict", "kind"):
+            with self.subTest(field):
+                edit(lambda i: i["tasks"][0].update({field: "invalid"}))
+                self.refused(field)
+        for name, change in {
+            "роль ревью": lambda i: i["tasks"][1].update(role="claude"),
+            "нет роли": lambda i: i["tasks"][0].update(role=None),
+            "пауза": lambda i: i["tasks"][0].update(pause_reason="OWNER"),
+            "нет ответа": lambda i: i["tasks"][0].update(result_sha256=None),
+            "состояние цикла": lambda i: i["cycle"].update(state="invalid"),
+            "название": lambda i: i["tasks"][0].update(title=" "),
+            "не UTF-8": lambda i: i["tasks"][0].update(title="\ud800"),
+        }.items():
+            with self.subTest(name):
+                edit(change)
+                self.refused("повреждён")
+        edit(lambda i: None)
+        self.load("--project", self.root / "нет", code=1)
+        self.assertFalse(self.other_db.exists())
+
+    def test_size_limit_is_the_same_for_export_and_import(self):
+        """M2: что выгрузилось, то и загрузится; слишком большое отклоняется до создания папки."""
+        limit = 5000
+        (self.source / "f").write_bytes(b"f" * limit)
+        with mock.patch.object(files, "MAX_FILE_BYTES", limit):
+            for extra, code in ((0, 0), (1, 1)):
+                for part in ("description", "result"):
+                    with self.subTest(part=part, extra=extra):
+                        self.quotas()
+                        # Кириллица: предел считается в байтах, а не в знаках.
+                        text = "я" * (limit // 2) + "a" * extra
+                        task_id = self.atm.create("Большая", text if part == "description" else "", "claude")
+                        self.atm.dispatch(task_id)
+                        self.result(task_id, text if part == "result" else "р", self.source, ["f"])
+                        self.out = self.root / f"{part}{extra}"
+                        out = self.run_cli("export", task_id, "--out", self.out, code=code)
+                        self.assertEqual(self.out.exists(), not code)
+                        if code:
+                            self.assertIn(f"{part}.md займёт {limit + 1} байт", out)
+                        else:
+                            self.load()
+
+    def test_size_limit_of_index(self):
+        task_id = self.approved({"a": "1"})
+        snapshot.export(self.store, task_id, self.root / "проба")
+        size = (self.root / "проба" / snapshot.INDEX).stat().st_size
+        with mock.patch.object(files, "MAX_FILE_BYTES", size - 1):
+            self.assertIn(f"{snapshot.INDEX} займёт {size} байт", self.run_cli("export", task_id, "--out", self.out, code=1))
+            self.assertFalse(self.out.exists())
+        with mock.patch.object(files, "MAX_FILE_BYTES", size):
+            self.run_cli("export", task_id, "--out", self.out)
+            self.load()
+
+    def test_export_reads_the_folder_back(self):
+        """Успех сообщается, только если записанную папку можно загрузить."""
+        task_id = self.approved({"a": "1"})
+        real = files.write
+
+        def broken(root, path, content):
+            real(root, path, content[:-1] if path.endswith("files/a") else content)
+        with mock.patch.object(files, "write", broken):
+            self.assertIn("не прошёл проверку", self.run_cli("export", task_id, "--out", self.out, code=1))
+        self.assertIn("не снимок", self.load(code=1))
 
 
 class Doctor(CliCase):

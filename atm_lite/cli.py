@@ -144,8 +144,11 @@ def _import(store, index, project):
 
 def _run(args):
     path = args.db or os.environ.get("ATM_DB") or DEFAULT_DB
-    # Снимок проверяется до открытия базы: негодный не создаст пустую.
-    index = snapshot.load(args.source) if args.command == "import" else None
+    index = None
+    if args.command == "import":  # всё проверяется до открытия базы: отказ не создаст пустую
+        index = snapshot.load(args.source)
+        if args.project:
+            files.folder(args.project)
     with Store(path, create=args.command in ("create", "quota", "import")) as store:
         atm = Orchestrator(store)
         name = args.command

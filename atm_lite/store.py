@@ -133,6 +133,14 @@ MIGRATION_1_TO_2 = (
 )
 
 
+CLOSED_BY_OWNER = "закрыт владельцем: "
+
+
+def closed_by_owner(cycle):
+    """Такой цикл хранится как finished с причиной; у обычного finished причины нет."""
+    return cycle["state"] == "finished" and cycle["reason"].startswith(CLOSED_BY_OWNER)
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -255,6 +263,6 @@ class Store:
             details["pause_reason"] = pause_reason
         self.add_event(task["id"], "status", task["status"], status, **details)
 
-    def set_cycle(self, task, state, reason=""):
+    def set_cycle(self, task, state, reason="", event="cycle", **details):
         self.db.execute("UPDATE cycles SET state = ?, reason = ? WHERE id = ?", (state, reason, task["cycle_id"]))
-        self.add_event(task["id"], "cycle", state=state, reason=reason)
+        self.add_event(task["id"], event, state=state, reason=reason, **details)

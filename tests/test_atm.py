@@ -873,6 +873,104 @@ class Overview(CliCase):
         self.assertIn("UTF-8", self.run_cli("result", task_id + 2, "--text-file", self.root / "cp.md", code=1))
 
 
+class Close(CliCase):
+    def test_closed_cycle_stops_asking(self):
+        task_id = self.approved({"a.txt": "1"}, "REJECTED")
+        self.assertIn(f"close {task_id + 1} --reason", self.run_cli("list"))
+        self.assertIn(f"close {task_id + 1} --reason", self.run_cli("doctor"))
+        other = self.atm.create("Другая", role="claude")
+        before = [tuple(row) for row in self.store.tasks()]
+
+        out = self.run_cli("close", task_id, "--reason", " Больше\nне нужно ")
+        self.assertIn("закрыт владельцем: Больше не нужно", out)
+        self.assertEqual([tuple(row) for row in self.store.tasks()], before)
+
+        out = self.run_cli("list")
+        self.assertNotIn("«Задача»", out)
+        self.assertNotIn("needs_owner_decision", out)
+        self.assertIn("«Другая»", out)
+        self.assertIn("Скрыто закрытых владельцем циклов: 1", out)
+        out = self.run_cli("list", "--all")
+        self.assertIn("«Задача»", out)
+        self.assertNotIn("Скрыто", out)
+        self.run_cli("list", other, "--all", code=1)
+        out = self.run_cli("doctor")
+        self.assertNotIn("«Задача»", out)
+        self.assertIn("неисправностей нет", out)
+        for number in (task_id, task_id + 1):
+            out = self.run_cli("status", number)
+            self.assertIn("finished — закрыт владельцем: Больше не нужно", out)
+            self.assertIn("Ждём: никого — цикл закрыт владельцем", out)
+
+        event = self.run_cli("history", task_id).splitlines()[-2]
+        for text in ("цикл закрыт владельцем", "Больше не нужно", "работа отклонена ревью"):
+            self.assertIn(text, event)
+
+    def test_reason_is_required(self):
+        task_id = self.running()
+        self.result(task_id, "не вышло", failed=True)
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+            main(["--db", str(self.db), "close", str(task_id)])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("не может быть пустым", self.run_cli("close", task_id, "--reason", "  ", code=1))
+        self.assertEqual(self.cycle(task_id)["state"], "needs_owner_decision")
+        self.run_cli("close", task_id, "--reason", "да")
+        self.assertIn("уже закрыт владельцем: да", self.run_cli("close", task_id, "--reason", "ещё", code=1))
+        self.assertEqual([e["type"] for e in self.store.events(task_id)].count("closed"), 1)
+        self.run_cli("close", 99, "--reason", "да", code=1)
+
+    def test_only_cycles_waiting_for_owner(self):
+        active = self.running()
+        approved = self.approved({"a.txt": "1"})
+        finished = self.running("codex")
+        self.result(finished, "анализ")
+        cancelled = self.atm.create("a")
+        self.atm.cancel(cancelled)
+        for task_id, state in ((active, "active"), (approved, "approved"), (finished, "finished"),
+                               (cancelled, "cancelled")):
+            with self.subTest(state=state):
+                events = len(self.store.events(task_id))
+                self.assertIn(f"сейчас {state}", self.run_cli("close", task_id, "--reason", "да", code=1))
+                self.assertEqual((self.cycle(task_id)["state"], len(self.store.events(task_id))), (state, events))
+        out = self.run_cli("list")
+        self.assertNotIn("Скрыто", out)
+        self.assertIn("Ждём: никого — работа завершена", out)
+
+    def test_limit_of_rounds(self):
+        task_id = self.running()
+        for number in range(3):
+            review_id = self.result(task_id, "р")
+            self.atm.dispatch(review_id)
+            next_id = self.review(review_id, "CHANGES_REQUIRED", "т")
+            if next_id:
+                task_id = next_id
+                self.atm.dispatch(task_id)
+        self.run_cli("close", 1, "--reason", "хватит")
+        self.assertIn("исчерпан лимит", self.run_cli("history", 1))
+        self.assertIn("  нет", self.run_cli("doctor").split("needs_owner_decision")[1])
+
+    def test_unfinished_apply_blocks_and_rollback_survives(self):
+        task_id = self.approved({"a.txt": "1"}, "REJECTED")
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, task_id, owner_decision="да")
+        self.assertIn(f"rollback {task_id}", self.run_cli("close", task_id + 1, "--reason", "да", code=1))
+        self.run_cli("rollback", task_id)
+        self.run_cli("apply", task_id, "--all", "--owner-decision", "да")
+        self.run_cli("close", task_id, "--reason", "принято")
+        self.assertIn(f"Записано в {self.project}: a.txt", self.run_cli("status", task_id))
+        self.run_cli("rollback", task_id)
+        self.assertEqual(self.tree(), {})
+
+    def test_damaged_closed_cycle_stays_visible(self):
+        cycle_id = self.store.db.execute(
+            "INSERT INTO cycles (state, reason) VALUES ('needs_owner_decision', 'x')").lastrowid
+        with self.store.transaction():
+            review_id = self.store.add_task(cycle_id, "review", "Ревью", "", "codex", 1)
+        self.run_cli("close", review_id, "--reason", "да")
+        self.assertIn("ПОВРЕЖДЁН", self.run_cli("list"))
+        self.run_cli("doctor", code=1)
+
+
 class Doctor(CliCase):
     def test_owner_decisions_and_unfinished(self):
         self.assertIn("неисправностей нет", self.run_cli("doctor"))

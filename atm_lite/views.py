@@ -6,12 +6,13 @@ import sqlite3
 
 from . import files
 from .briefs import attempt_id
-from .store import MAX_ROUNDS, QUOTA_STATES, ROLES
+from .store import MAX_ROUNDS, QUOTA_STATES, ROLES, closed_by_owner
 
 EVENTS = {
     "status": "статус",
     "assigned": "назначена роль",
     "cycle": "цикл",
+    "closed": "цикл закрыт владельцем",
     "verdict_received": "получен вердикт",
     "apply_prepared": "запись в проект начата",
     "applied": "запись в проект завершена",
@@ -109,6 +110,10 @@ def _after_approval(store, cycle, work_id):
     return "никого — работа одобрена, файлы записаны в проект"
 
 
+def _close_hint(task_id):
+    return f'закрыть цикл: close {task_id} --reason "ПРИЧИНА"'
+
+
 def waiting(store, cycle_id):
     """Кого ждёт цикл и что делать дальше."""
     cycle, tasks = store.cycle(cycle_id), store.tasks(cycle_id)
@@ -117,7 +122,9 @@ def waiting(store, cycle_id):
     task = tasks[-1]
     number, role = task["id"], task["role"]
     if cycle["state"] == "needs_owner_decision":
-        return f"владельца — нужно решение: {cycle['reason']}"
+        return f"владельца — нужно решение: {cycle['reason']}; {_close_hint(number)}"
+    if closed_by_owner(cycle):
+        return "никого — цикл закрыт владельцем"
     if cycle["state"] == "approved":
         return _after_approval(store, cycle, _last_work(tasks)["id"])
     if cycle["state"] == "finished":
@@ -172,14 +179,25 @@ def _unfinished(store):
             for row in files.unfinished(store)]
 
 
-def overview(store):
+def _hidden(store, cycle_id):
+    """Закрытый владельцем цикл не показывается, если он цел."""
+    cycle = store.cycle(cycle_id)
+    return not _damage(cycle, store.tasks(cycle_id)) and closed_by_owner(cycle)
+
+
+def overview(store, show_all=False):
     lines = ["Квоты:"] + [f"  {quota_text(store, role)}" for role in ROLES]
     cycles = store.db.execute("SELECT DISTINCT cycle_id FROM tasks ORDER BY cycle_id").fetchall()
     if not cycles:
         lines += ["", "Задач нет."]
+    hidden = [] if show_all else [row for row in cycles if _hidden(store, row["cycle_id"])]
     for row in cycles:
+        if row in hidden:
+            continue
         tasks = store.tasks(row["cycle_id"])
         lines += ["", f"«{tasks[0]['title']}»", *summary(store, row["cycle_id"]), *map(_task_line, tasks)]
+    if hidden:
+        lines += ["", f"Скрыто закрытых владельцем циклов: {len(hidden)}. Показать все: list --all"]
     unfinished = _unfinished(store)
     return lines + ([""] + unfinished if unfinished else [])
 
@@ -258,6 +276,8 @@ def _check_decisions(store):
         tasks = store.tasks(row["id"])
         title = f"задача {tasks[-1]['id']} «{tasks[0]['title']}»" if tasks else f"цикл {row['id']}"
         lines.append(f"  {title} — {row['reason']}")
+        if tasks:
+            lines.append(f"    {_close_hint(tasks[-1]['id'])}")
         work = _last_work(tasks)
         if work:
             lines += [f"    {text}" for text in _written_text(store, work["id"])]

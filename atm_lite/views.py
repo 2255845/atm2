@@ -1,7 +1,9 @@
 """Сводки для владельца: list, status, history, doctor."""
 
 import json
+import os
 import re
+import shlex
 import sqlite3
 
 from . import files
@@ -18,6 +20,7 @@ EVENTS = {
     "applied": "запись в проект завершена",
     "rollback_started": "откат начат",
     "rolled_back": "откат завершён",
+    "imported": "загружена из снимка",
 }
 PAUSES = {
     "OWNER": "остановил владелец",
@@ -44,10 +47,26 @@ def _status(task):
     return task["status"] + (f" ({task['pause_reason']})" if task["pause_reason"] else "")
 
 
+def quote(text, windows=os.name == "nt"):
+    """Аргумент, который можно скопировать в командную строку как есть: с кавычками, если они нужны.
+
+    Для Windows двойные кавычки годятся и PowerShell, и cmd. Знаки, которые PowerShell раскрывает
+    внутри двойных кавычек, требуют одинарных: такую подсказку поймёт только PowerShell.
+    """
+    if not windows:
+        return shlex.quote(text)
+    if re.fullmatch(r"(?!-)[\w./\\:+-]+", text):
+        return text
+    # Обратная черта перед закрывающей кавычкой отменила бы её.
+    text += "\\" * (len(text) - len(text.rstrip("\\")))
+    if re.search("[$`\u201c\u201d\u201e]", text):
+        return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
+    return f'"{text}"'
+
+
 def _option(name, value):
-    """Параметр команды, который можно скопировать как есть: с кавычками, если они нужны."""
-    text = value if re.fullmatch(r"[\w./\\:+-]+", value) else f'"{value}"'
-    return f"{name}={text}" if value.startswith("-") else f"{name} {text}"
+    # Значение с «-» в начале иначе было бы принято за параметр.
+    return quote(f"{name}={value}") if value.startswith("-") else f"{name} {quote(value)}"
 
 
 def _last_work(tasks):
@@ -92,13 +111,13 @@ def _written_text(store, work_id):
 
 def _after_approval(store, cycle, work_id):
     if any(row["task_id"] == work_id for row in files.unfinished(store)):
-        return f"владельца — не завершена запись или откат: rollback {work_id}"
+        return "owner", f"не завершена запись или откат: rollback {work_id}"
     paths, projects = _written(store, work_id)
     if not paths:
-        return "никого — работа одобрена"
+        return None, "работа одобрена"
     if not projects:
         where = "" if cycle["project"] else " --project ПАПКА"
-        return f"владельца — работа одобрена, можно записать файлы: apply {work_id}{where} --all"
+        return "owner", f"работа одобрена, можно записать файлы: apply {work_id}{where} --all"
     # --all записал бы заново и те файлы, которые уже в проекте и могли быть изменены.
     commands = []
     for project, _, left in projects:
@@ -106,39 +125,40 @@ def _after_approval(store, cycle, work_id):
             where = "" if cycle["project"] else " " + _option("--project", project)
             commands.append(f"apply {work_id}{where} " + " ".join(_option("--file", path) for path in left))
     if commands:
-        return f"владельца — работа одобрена, можно записать оставшиеся файлы: {'; '.join(commands)}"
-    return "никого — работа одобрена, файлы записаны в проект"
+        return "owner", f"работа одобрена, можно записать оставшиеся файлы: {'; '.join(commands)}"
+    return None, "работа одобрена, файлы записаны в проект"
 
 
 def _close_hint(task_id):
-    return f'закрыть цикл: close {task_id} --reason "ПРИЧИНА"'
+    # Готового текста причины здесь нет намеренно: скопированная без неё команда ничего не закроет.
+    return f"закрыть цикл: close {task_id} --reason — после --reason допишите свою причину в кавычках"
 
 
-def waiting(store, cycle_id):
-    """Кого ждёт цикл и что делать дальше."""
+def _next_step(store, cycle_id):
+    """(кого ждёт цикл: owner, claude, codex или None; что делать дальше)."""
     cycle, tasks = store.cycle(cycle_id), store.tasks(cycle_id)
     if _damage(cycle, tasks):
-        return "владельца — цикл повреждён: doctor"
+        return "owner", "цикл повреждён: doctor"
     task = tasks[-1]
     number, role = task["id"], task["role"]
     if cycle["state"] == "needs_owner_decision":
-        return f"владельца — нужно решение: {cycle['reason']}; {_close_hint(number)}"
+        return "owner", f"нужно решение: {cycle['reason']}; {_close_hint(number)}"
     if closed_by_owner(cycle):
-        return "никого — цикл закрыт владельцем"
+        return None, "цикл закрыт владельцем"
     if cycle["state"] == "approved":
         return _after_approval(store, cycle, _last_work(tasks)["id"])
     if cycle["state"] == "finished":
-        return "никого — работа завершена"
+        return None, "работа завершена"
     if cycle["state"] == "cancelled":
-        return f"никого — {cycle['reason']}"
+        return None, cycle["reason"]
     if task["status"] == "running":
         # Номер попытки берут из самого ответа: подставленный сюда выдал бы старый ответ за новый.
         command = (f"review {number} --attempt N.M --verdict ВЕРДИКТ --text-file ОТВЕТ"
                    " (N.M — из первой строки ответа)" if task["kind"] == "review"
                    else f"result {number} --text-file ОТВЕТ")
-        return f"{role} — ответ на попытку {attempt_id(task)}, затем: {command}"
+        return role, f"ответ на попытку {attempt_id(task)}, затем: {command}"
     if role is None:
-        return f"владельца — не назначена роль: assign {number} claude"
+        return "owner", f"не назначена роль: assign {number} claude"
     quota = store.quota(role)
     ready = quota is not None and QUOTA_STATES[quota["state"]] is None
     steps = [] if ready else [f"quota {role} available (когда квота есть)"]
@@ -146,7 +166,14 @@ def waiting(store, cycle_id):
         steps.append(f"resume {number}")
     steps.append(f"dispatch {number}")
     what = f"пауза, {PAUSES[task['pause_reason']]}" if task["status"] == "paused" else "ждёт запуска"
-    return f"{role} — {what}: {', затем '.join(steps)}"
+    return role, f"{what}: {', затем '.join(steps)}"
+
+
+def waiting(store, cycle_id):
+    """Кого ждёт цикл и что делать дальше, одной строкой."""
+    who, what = _next_step(store, cycle_id)
+    names = {"owner": "владельца", None: "никого"}
+    return f"{names.get(who, who)} — {what}"
 
 
 def summary(store, cycle_id):
@@ -185,19 +212,23 @@ def _hidden(store, cycle_id):
     return not _damage(cycle, store.tasks(cycle_id)) and closed_by_owner(cycle)
 
 
+def _shown_cycles(store, show_all):
+    """(номера циклов для сводки, сколько скрыто)."""
+    cycles = [row["cycle_id"] for row in store.db.execute("SELECT DISTINCT cycle_id FROM tasks ORDER BY cycle_id")]
+    shown = [cycle_id for cycle_id in cycles if show_all or not _hidden(store, cycle_id)]
+    return shown, len(cycles) - len(shown)
+
+
 def overview(store, show_all=False):
     lines = ["Квоты:"] + [f"  {quota_text(store, role)}" for role in ROLES]
-    cycles = store.db.execute("SELECT DISTINCT cycle_id FROM tasks ORDER BY cycle_id").fetchall()
-    if not cycles:
+    cycles, hidden = _shown_cycles(store, show_all)
+    if not cycles and not hidden:
         lines += ["", "Задач нет."]
-    hidden = [] if show_all else [row for row in cycles if _hidden(store, row["cycle_id"])]
-    for row in cycles:
-        if row in hidden:
-            continue
-        tasks = store.tasks(row["cycle_id"])
-        lines += ["", f"«{tasks[0]['title']}»", *summary(store, row["cycle_id"]), *map(_task_line, tasks)]
+    for cycle_id in cycles:
+        tasks = store.tasks(cycle_id)
+        lines += ["", f"«{tasks[0]['title']}»", *summary(store, cycle_id), *map(_task_line, tasks)]
     if hidden:
-        lines += ["", f"Скрыто закрытых владельцем циклов: {len(hidden)}. Показать все: list --all"]
+        lines += ["", f"Скрыто закрытых владельцем циклов: {hidden}. Показать все: list --all"]
     unfinished = _unfinished(store)
     return lines + ([""] + unfinished if unfinished else [])
 
@@ -244,6 +275,82 @@ def history(store, task_id):
     lines += _events(store, task_id)
     others = [str(row["id"]) for row in store.tasks(task["cycle_id"]) if row["id"] != task_id]
     return lines + ([f"Другие задачи этого цикла: {', '.join(others)}."] if others else [])
+
+
+# --- машиночитаемый вывод: ключи описаны в HOW_TO_USE.md и не меняются без повышения JSON_VERSION ---
+
+JSON_VERSION = 1
+
+
+def _quotas_data(store):
+    quotas = {role: store.quota(role) for role in ROLES}
+    return {role: {"state": row["state"] if row else "unknown", "note": row["note"] if row else "",
+                   "observed_at": row["observed_at"] if row else None} for role, row in quotas.items()}
+
+
+def _task_data(task):
+    data = {name: task[name] for name in ("id", "cycle_id", "kind", "title", "role", "status", "pause_reason",
+                                          "review_verdict", "cycle_count", "created_at", "updated_at")}
+    return {**data, "attempt": attempt_id(task)}
+
+
+def _cycle_data(store, cycle_id):
+    cycle, tasks = store.cycle(cycle_id), store.tasks(cycle_id)
+    work = _last_work(tasks)
+    verdicts = [task["review_verdict"] for task in tasks if task["kind"] == "review" and task["review_verdict"]]
+    who, what = _next_step(store, cycle_id)
+    return {
+        "id": cycle_id,
+        "title": tasks[0]["title"] if tasks else None,
+        "state": cycle["state"] if cycle else None,
+        "reason": cycle["reason"] if cycle else None,
+        "closed_by_owner": bool(cycle and closed_by_owner(cycle)),
+        "project": cycle["project"] if cycle else None,
+        "round": tasks[-1]["cycle_count"] if tasks else None,
+        "max_rounds": MAX_ROUNDS,
+        "verdict": verdicts[-1] if verdicts else None,
+        "waiting_for": who,
+        "next_step": what,
+        "damage": _damage(cycle, tasks),
+        "written": [{"project": project, "files": done, "remaining": left}
+                    for project, done, left in (_written(store, work["id"])[1] if work else [])],
+        "tasks": [_task_data(task) for task in tasks],
+    }
+
+
+def _unfinished_data(store):
+    return [{"task_id": row["task_id"], "project": row["project"]} for row in files.unfinished(store)]
+
+
+def overview_data(store, show_all=False):
+    cycles, hidden = _shown_cycles(store, show_all)
+    return {
+        "version": JSON_VERSION,
+        "quotas": _quotas_data(store),
+        "cycles": [_cycle_data(store, cycle_id) for cycle_id in cycles],
+        "hidden_closed_cycles": hidden,
+        "unfinished": _unfinished_data(store),
+    }
+
+
+def details_data(store, task_id):
+    task = store.task(task_id)
+    return {
+        "version": JSON_VERSION,
+        "quotas": _quotas_data(store),
+        "task": {
+            **_task_data(task),
+            "description": task["description"],
+            "result": task["result"],
+            "files": [{"path": row["path"], "size": len(row["content"]), "sha256": row["sha256"]}
+                      for row in store.files(task_id)],
+            "events": [{"at": row["at"], "type": row["type"], "from_status": row["from_status"],
+                        "to_status": row["to_status"], "details": json.loads(row["details"])}
+                       for row in store.events(task_id)],
+        },
+        "cycle": _cycle_data(store, task["cycle_id"]),
+        "unfinished": [row for row in _unfinished_data(store) if row["task_id"] == task_id],
+    }
 
 
 def _check_database(store):

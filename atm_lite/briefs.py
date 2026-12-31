@@ -107,10 +107,7 @@ def build(store, task_id, out=None, template=None):
         "verdicts": " / ".join(VERDICTS),
     }, REQUIRED if template else ())
     if out:
-        root = Path(out).resolve()
-        if root.exists() and (not root.is_dir() or any(root.iterdir())):
-            raise AtmError(f"{root} уже существует и не пуста. Укажите новую папку.")
-        root.mkdir(parents=True, exist_ok=True)
+        root = project_files.new_folder(out)
         for name, rows in (("files", current), ("previous_files", previous)):
             if rows:
                 (root / name).mkdir()

@@ -1,12 +1,13 @@
 """Командная строка ATM-Lite."""
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
 from pathlib import Path
 
-from . import files, views
+from . import files, snapshot, views
 from .briefs import attempt_from_answer, attempt_id
 from .orchestrator import Orchestrator
 from .store import PAUSE_REASONS, QUOTA_STATES, ROLES, AtmError, Store, UsageError
@@ -46,6 +47,7 @@ def _parser():
     sub = command("status", "сводка по циклам и квотам или подробности одной задачи", with_id=False, aliases=["list"])
     sub.add_argument("id", type=int, nargs="?", help="номер задачи")
     sub.add_argument("--all", action="store_true", help="без номера: показать и закрытые владельцем циклы")
+    sub.add_argument("--json", action="store_true", help="машиночитаемый вывод для скриптов")
     sub.add_argument("--brief", action="store_true", help="показать задание для агента")
     brief_options(sub, "вместе с --brief: выгрузить задание и файлы")
 
@@ -93,6 +95,12 @@ def _parser():
     command("cancel", "отменить задачу и её цикл")
     command("close", "закрыть цикл, который ждёт решения владельца").add_argument(
         "--reason", required=True, metavar="ПРИЧИНА", help="почему владелец закрывает цикл; попадёт в журнал")
+
+    command("export", "выгрузить цикл задачи в папку: метаданные, тексты, файлы результата, журнал").add_argument(
+        "--out", required=True, metavar="ПАПКА", help="новая или пустая папка")
+    sub = command("import", "загрузить цикл из папки export; задачи получат новые номера", with_id=False)
+    sub.add_argument("--from", dest="source", required=True, metavar="ПАПКА", help="папка, созданная export")
+    sub.add_argument("--project", metavar="ПАПКА", help="закрепить проект; путь из снимка сам не закрепляется")
     return parser
 
 
@@ -117,21 +125,54 @@ def _print_brief(store, args, brief):
               file=sys.stderr)
 
 
+def _print_json(data):
+    # Только ASCII: кириллица записана как \uXXXX и не портится ни в какой кодировке консоли.
+    print(json.dumps(data, indent=2))
+
+
+def _import(store, index, project):
+    ids = snapshot.restore(store, index, project)
+    print("Цикл загружен. Номера задач: " + ", ".join(f"{old} → {new}" for old, new in ids.items()) + ".")
+    last = index["tasks"][-1]
+    if last["status"] == "running":
+        print(f"Задача {last['id']} выполнялась, поэтому здесь она на паузе. Ответ на прежнюю попытку записывайте "
+              "в исходную базу, а здесь запустите задачу заново.")
+    if index["cycle"]["project"] and not project:
+        print(f"Проект из снимка не закреплён: {index['cycle']['project']}. Папку нужно указать при apply.")
+    _print_cycle(store, ids[last["id"]])
+
+
 def _run(args):
     path = args.db or os.environ.get("ATM_DB") or DEFAULT_DB
-    with Store(path, create=args.command in ("create", "quota")) as store:
+    # Снимок проверяется до открытия базы: негодный не создаст пустую.
+    index = snapshot.load(args.source) if args.command == "import" else None
+    with Store(path, create=args.command in ("create", "quota", "import")) as store:
         atm = Orchestrator(store)
         name = args.command
         if name == "create":
             task_id = atm.create(args.title, _text(args), args.role, args.project)
             print(f"Создана задача {task_id}.")
+        elif name == "export":
+            root, numbers = snapshot.export(store, args.id, args.out)
+            print(f"Цикл задачи {args.id} выгружен в {root}: задачи {', '.join(map(str, numbers))}.\n"
+                  "Точки отката не выгружаются: rollback возможен только в этой базе.\n"
+                  f"Загрузить в другую базу: import --from {views.quote(str(root))}")
+        elif name == "import":
+            _import(store, index, args.project)
         elif name in ("status", "list"):
+            if args.json and (args.brief or args.out or args.template):
+                raise AtmError("--json не сочетается с --brief, --out и --template.")
             if args.id is None:
                 if args.brief or args.out or args.template:
                     raise AtmError("Для --brief, --out и --template нужен номер задачи.")
-                print("\n".join(views.overview(store, args.all)))
+                if args.json:
+                    _print_json(views.overview_data(store, args.all))
+                else:
+                    print("\n".join(views.overview(store, args.all)))
             elif args.all:
                 raise AtmError("--all работает только без номера задачи.")
+            elif args.json:
+                _print_json(views.details_data(store, args.id))
             elif args.brief:
                 _print_brief(store, args, atm.brief(args.id, args.out, args.template))
             elif args.out or args.template:

@@ -1,7 +1,9 @@
 import contextlib
 import io
+import json
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -10,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from atm_lite import files
+from atm_lite import files, snapshot, views
 from atm_lite.briefs import attempt_from_answer
 from atm_lite.cli import main
 from atm_lite.orchestrator import Orchestrator, attempt_id
@@ -878,6 +880,7 @@ class Close(CliCase):
         task_id = self.approved({"a.txt": "1"}, "REJECTED")
         self.assertIn(f"close {task_id + 1} --reason", self.run_cli("list"))
         self.assertIn(f"close {task_id + 1} --reason", self.run_cli("doctor"))
+        self.assertEqual(self.cycle(task_id)["state"], "needs_owner_decision")
         other = self.atm.create("Другая", role="claude")
         before = [tuple(row) for row in self.store.tasks()]
 
@@ -969,6 +972,524 @@ class Close(CliCase):
         self.run_cli("close", review_id, "--reason", "да")
         self.assertIn("ПОВРЕЖДЁН", self.run_cli("list"))
         self.run_cli("doctor", code=1)
+
+
+class CloseHint(CliCase):
+    def test_copied_hint_does_not_close(self):
+        """L1: подсказка не содержит готовой причины, поэтому скопированная команда отклоняется."""
+        task_id = self.approved({"a.txt": "1"}, "REJECTED")
+        for command in ("list", "doctor"):
+            out = self.run_cli(command)
+            self.assertNotIn("ПРИЧИНА", out)
+            line = next(line for line in out.splitlines() if "закрыть цикл: " in line)
+            hint = line.split("закрыть цикл: ")[1]
+            self.assertTrue(hint.startswith(f"close {task_id + 1} --reason — "), hint)
+            self.assertIn("допишите", hint)
+            for copied in (hint.split(" — ")[0], hint):
+                with self.subTest(command=command, copied=copied), self.assertRaises(SystemExit) as caught, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    main(["--db", str(self.db), *copied.split()])
+                self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(self.cycle(task_id)["state"], "needs_owner_decision")
+
+
+class Quoting(CliCase):
+    NAMES = ("a b.txt", "it's.txt", "$HOME.txt", "a`b.txt", "x & y;(1).txt", "100%.txt", "-dash.txt", "- $x'.txt",
+             "“кавычки”.txt", "#1,[2]{3}@~!^=.txt", "кириллица.txt")
+
+    def test_windows_rules(self):
+        for text, expected in (("D:\\Work\\a.txt", "D:\\Work\\a.txt"), ("D:\\My Work", '"D:\\My Work"'),
+                               ("it's", '"it\'s"'), ("a&b", '"a&b"'), ("$x's", "'$x''s'"), ("a`b", "'a`b'"),
+                               ("“a”", "'“a”'"), ("$’", "'$’’'"), ("\\\\srv\\my share\\", '"\\\\srv\\my share\\\\"'),
+                               ("-a", '"-a"')):
+            with self.subTest(text=text):
+                self.assertEqual(views.quote(text, windows=True), expected)
+
+    def shells(self):
+        """Оболочки, для которых предназначены подсказки на этой системе."""
+        if os.name != "nt":
+            return [["sh", "-c"]]
+        return [[name, "-NoProfile", "-NonInteractive", "-Command"] for name in ("powershell", "pwsh") if shutil.which(name)]
+
+    def test_shell_reads_hint_back(self):
+        """Настоящая оболочка возвращает из подсказки ровно те имена, которые в неё попали."""
+        script = self.root / "echo.py"
+        script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        options = " ".join(views._option("--file", name) for name in self.NAMES)
+        expected = [part for name in self.NAMES
+                    for part in ([f"--file={name}"] if name.startswith("-") else ["--file", name])]
+        call = "& " if os.name == "nt" else ""
+        for shell in self.shells():
+            with self.subTest(shell=shell[0]):
+                done = subprocess.run([*shell, f"{call}{views.quote(sys.executable)} {views.quote(str(script))} {options}"],
+                                      capture_output=True, timeout=60)
+                self.assertEqual(json.loads(done.stdout), expected, done.stderr)
+
+    def test_hint_works_for_special_names(self):
+        project = self.root / "My $project & co"
+        project.mkdir()
+        for name in ("first", *self.NAMES):
+            (self.source / name).write_text("1", encoding="utf-8")
+        task_id = self.running()
+        review_id = self.result(task_id, "р", self.source, ["first", *self.NAMES])
+        self.atm.dispatch(review_id)
+        self.review(review_id, "APPROVED", "т")
+        self.run_cli("apply", task_id, "--project", project, "--file", "first")
+        hint = self.run_cli("list").split("оставшиеся файлы: ")[1].splitlines()[0]
+        if os.name != "nt":
+            self.run_cli(*shlex.split(hint))
+            self.assertEqual({path.name for path in project.iterdir()}, {"first", *self.NAMES})
+        self.assertIn(views.quote(str(project)), hint)
+
+
+class Json(CliCase):
+    def read(self, *args):
+        out, err = self.run_both(*args, "--json")
+        self.assertEqual(err, "")
+        self.assertTrue(out.isascii())
+        return json.loads(out)
+
+    def test_empty_and_keys(self):
+        self.assertEqual(self.read("list"), {
+            "version": 1, "cycles": [], "hidden_closed_cycles": 0, "unfinished": [],
+            "quotas": {role: {"state": "unknown", "note": "", "observed_at": None} for role in ("claude", "codex")}})
+        task_id = self.approved({"a.txt": "1", "b c.txt": "22"})
+        data = self.read("list")
+        self.assertEqual(self.read("status"), data)
+        cycle = data["cycles"][0]
+        self.assertEqual(set(cycle), {
+            "id", "title", "state", "reason", "closed_by_owner", "project", "round", "max_rounds", "verdict", "waiting_for",
+            "next_step", "damage", "written", "tasks"})
+        self.assertEqual(set(cycle["tasks"][0]), {
+            "id", "cycle_id", "kind", "title", "role", "status", "pause_reason", "review_verdict", "cycle_count",
+            "created_at", "updated_at", "attempt"})
+        self.assertEqual((cycle["title"], cycle["state"], cycle["verdict"], cycle["waiting_for"], cycle["round"]),
+                         ("Задача", "approved", "APPROVED", "owner", 1))
+        self.assertEqual([task["attempt"] for task in cycle["tasks"]], [f"{task_id}.1", f"{task_id + 1}.1"])
+        self.run_cli("apply", task_id, "--file", "a.txt")
+        data = self.read("status", task_id)
+        self.assertEqual(set(data), {"version", "quotas", "task", "cycle", "unfinished"})
+        self.assertEqual(data["cycle"]["written"],
+                         [{"project": str(self.project), "files": ["a.txt"], "remaining": ["b c.txt"]}])
+        self.assertEqual((data["task"]["description"], data["task"]["result"]), ("Сделать", "готово"))
+        self.assertEqual(data["task"]["files"][1], {"path": "b c.txt", "size": 2, "sha256": files.sha256(b"22")})
+        self.assertEqual(data["task"]["events"][-1]["type"], "applied")
+        self.assertEqual(set(data["task"]["events"][-1]), {"at", "type", "from_status", "to_status", "details"})
+        self.run_cli("apply", task_id, "--file", "b c.txt")
+        self.assertIsNone(self.read("status", task_id)["cycle"]["waiting_for"])
+
+    def test_closed_unfinished_and_damaged(self):
+        closed = self.running()
+        self.result(closed, "сбой", failed=True)
+        self.run_cli("close", closed, "--reason", "хватит")
+        task_id = self.approved({"a.txt": "1"})
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, task_id)
+        data = self.read("list")
+        self.assertEqual((len(data["cycles"]), data["hidden_closed_cycles"]), (1, 1))
+        self.assertEqual(data["unfinished"], [{"task_id": task_id, "project": str(self.project)}])
+        self.assertEqual(self.read("status", closed)["unfinished"], [])
+        data = self.read("list", "--all")
+        self.assertEqual((len(data["cycles"]), data["hidden_closed_cycles"]), (2, 0))
+        self.assertTrue(data["cycles"][0]["closed_by_owner"])
+        self.store.db.execute("PRAGMA foreign_keys = OFF")
+        self.store.db.execute("DELETE FROM cycles WHERE id = 1")
+        damaged = self.read("list")["cycles"][0]
+        self.assertEqual((damaged["damage"], damaged["state"], damaged["waiting_for"]),
+                         ("нет записи о цикле", None, "owner"))
+
+    def test_errors_leave_stdout_empty(self):
+        self.atm.create("a")
+        for args in (("status", 99), ("status", 1, "--brief"), ("list", "--out", "x"), ("status", 1, "--all")):
+            out, err = self.run_both(*args, "--json", code=1)
+            self.assertEqual(out, "")
+            self.assertIn("Ошибка", err)
+
+
+class Snapshot(CliCase):
+    def setUp(self):
+        super().setUp()
+        self.out = self.root / "снимок 1"
+        self.other_db = self.root / "other.db"
+
+    def load(self, *args, code=0, db=None):
+        """import в другую базу."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            actual = main(["--db", str(db or self.other_db), "import", "--from", str(self.out), *map(str, args)])
+        self.assertEqual(actual, code, out.getvalue() + err.getvalue())
+        return out.getvalue() + err.getvalue()
+
+    def other(self):
+        store = Store(self.other_db)
+        self.addCleanup(store.close)
+        return store
+
+    def two_rounds(self):
+        """Цикл из двух кругов: первый с замечаниями, второй одобрен."""
+        self.running()  # сдвигает номера, чтобы новые отличались от прежних
+        first = self.approved({"src/a b.txt": "один\r\n", "x.bin": "\0\1"}, "CHANGES_REQUIRED")
+        self.atm.dispatch(first + 2)
+        review = self.result(first + 2, "второй\r\nответ", self.source, ["src/a b.txt", "x.bin"])
+        self.atm.dispatch(review)
+        self.review(review, "APPROVED", "хорошо")
+        return first
+
+    def test_round_trip(self):
+        first = self.two_rounds()
+        self.run_cli("apply", first + 2, "--all")
+        before = self.db.read_bytes()
+        out = self.run_cli("export", first + 1, "--out", self.out)
+        self.assertEqual(self.db.read_bytes(), before)  # база не меняется
+        self.assertIn(f"import --from {views.quote(str(self.out))}", out)
+        self.assertEqual((self.out / "tasks" / str(first + 2) / "result.md").read_bytes(), "второй\r\nответ".encode())
+        self.assertTrue((self.out / "tasks" / str(first) / "files" / "src" / "a b.txt").is_file())
+
+        out = self.load()
+        self.assertIn(f"{first} → 1, {first + 1} → 2, {first + 2} → 3, {first + 3} → 4", out)
+        self.assertIn(f"Проект из снимка не закреплён: {self.project}", out)
+        store = self.other()
+        old, new = self.store.tasks(self.store.task(first)["cycle_id"]), store.tasks()
+        same = [name for name in old[0].keys() if name not in ("id", "cycle_id")]
+        self.assertEqual([[row[name] for name in same] for row in new], [[row[name] for name in same] for row in old])
+        for old_task, new_task in zip(old, new):
+            self.assertEqual([tuple(row)[1:] for row in store.files(new_task["id"])],
+                             [tuple(row)[1:] for row in self.store.files(old_task["id"])])
+            events = store.events(new_task["id"])
+            self.assertEqual([tuple(row)[2:] for row in events[:-1]],
+                             [tuple(row)[2:] for row in self.store.events(old_task["id"])])
+            self.assertEqual(events[-1]["type"], "imported")
+            self.assertEqual(json.loads(events[-1]["details"])["source_task"], old_task["id"])
+        self.assertEqual(tuple(store.cycle(1))[1:], ("approved", "", None))
+        self.assertIn("загружена из снимка", "\n".join(views.history(store, 3)))
+        self.assertFalse(views.doctor(store)[1])
+        with self.assertRaisesRegex(AtmError, "не задан проект"):  # путь из снимка права записи не даёт
+            files.apply(store, 3)
+        with self.assertRaisesRegex(AtmError, "нет записи"):
+            files.rollback(store, 3)
+        target = self.root / "target"
+        target.mkdir()
+        files.apply(store, 3, project=target)
+        self.assertEqual((target / "src" / "a b.txt").read_bytes(), (self.source / "src" / "a b.txt").read_bytes())
+
+    def test_same_database_gets_a_copy(self):
+        first = self.two_rounds()
+        count = len(self.store.tasks())
+        original = [tuple(row) for row in self.store.tasks()]
+        self.run_cli("export", first, "--out", self.out)
+        self.assertIn("approved", self.load("--project", self.project, db=self.db))
+        self.assertEqual([tuple(row) for row in self.store.tasks()][:count], original)
+        self.assertEqual(len(self.store.tasks()), count + 4)
+        self.assertEqual(self.cycle(count + 1)["project"], str(self.project))
+        self.run_cli("apply", count + 3, "--all")
+
+    def test_exported_again_after_import(self):
+        self.run_cli("export", self.two_rounds(), "--out", self.out)
+        self.load()
+        snapshot.export(self.other(), 1, self.root / "again")
+        first, second = (snapshot.load(path) for path in (self.out, self.root / "again"))
+        self.assertEqual([task["contents"] for task in first["tasks"]], [task["contents"] for task in second["tasks"]])
+        # Номера в журнале остались от первой базы, и это не мешает второму переносу.
+        self.assertEqual(snapshot.restore(self.other(), second), {1: 5, 2: 6, 3: 7, 4: 8})
+
+    def test_every_state_and_work_goes_on(self):
+        self.quotas()
+        queued = self.atm.create("Очередь", role="claude")
+        unassigned = self.atm.create("Без роли")
+        paused = self.running()
+        self.atm.pause(paused, "CONFIRMED_EXHAUSTED")
+        running = self.running()
+        failed = self.running()
+        self.result(failed, "сбой", failed=True)
+        closed = self.running()
+        self.result(closed, "сбой", failed=True)
+        self.atm.close(closed, "задача 1 не выполнена, но это слова владельца")
+        cancelled = self.running()
+        self.atm.cancel(cancelled)
+        finished = self.running("codex")
+        self.result(finished, "анализ")
+        failed_review = self.result(self.running(), "р")
+        self.atm.dispatch(failed_review)
+        self.result(failed_review, "сбой", failed=True)
+        rejected = self.approved({"a": "1"}, "REJECTED")
+        limit = self.running()
+        for number in range(3):
+            review_id = self.result(limit, "р")
+            self.atm.dispatch(review_id)
+            limit = self.review(review_id, "CHANGES_REQUIRED", "т") or limit
+            if number < 2:
+                self.atm.dispatch(limit)
+        store, ids = Store(self.other_db, create=True), {}
+        self.addCleanup(store.close)
+        Orchestrator(store).create("сдвигает номера")
+        for task_id in (queued, unassigned, paused, running, failed, closed, cancelled, finished, failed_review, rejected,
+                        limit):
+            with self.subTest(title=self.store.task(task_id)["title"], state=self.cycle(task_id)["state"]):
+                out = self.root / f"out{task_id}"
+                snapshot.export(self.store, task_id, out)
+                ids.update(snapshot.restore(store, snapshot.load(out)))
+                task, copy = self.store.task(task_id), store.task(ids[task_id])
+                self.assertEqual(copy["status"], "paused" if task_id == running else task["status"])
+                self.assertEqual(store.cycle(copy["cycle_id"])["state"], self.cycle(task_id)["state"])
+                snapshot.export(store, copy["id"], self.root / f"again{task_id}")  # и переносится дальше
+
+        def reason(task_id):
+            return store.cycle(store.task(ids[task_id])["cycle_id"])["reason"]
+        self.assertNotEqual(ids[failed_review], failed_review)
+        self.assertEqual(reason(failed_review), f"задача {ids[failed_review]} не выполнена")
+        self.assertEqual(reason(cancelled), f"отменена задача {ids[cancelled]}")
+        self.assertEqual(reason(closed), "закрыт владельцем: задача 1 не выполнена, но это слова владельца")
+
+        # Прерванный запуск продолжается новой попыткой, ответ на старую не принимается.
+        atm, number = Orchestrator(store), ids[running]
+        atm.set_quota("claude", "available")
+        atm.resume(number)
+        self.assertIn(f"Попытка: {number}.2", atm.dispatch(number))
+        with self.assertRaises(AtmError):
+            atm.result(number, None, f"Попытка: {running}.1\nстарый")
+        self.assertIsNotNone(atm.result(number, None, f"Попытка: {number}.2\nновый"))
+
+    def test_export_refusals(self):
+        task_id = self.approved({"a.txt": "1"})
+        self.assertIn("не пуста", self.run_cli("export", task_id, "--out", self.source, code=1))
+        self.run_cli("export", 99, "--out", self.out, code=1)
+        with mock.patch.object(files, "write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            files.apply(self.store, task_id)
+        self.assertIn(f"rollback {task_id}", self.run_cli("export", task_id, "--out", self.out, code=1))
+        self.run_cli("rollback", task_id)
+        self.store.db.execute("UPDATE task_files SET content = x'00'")
+        self.assertIn("повреждён", self.run_cli("export", task_id, "--out", self.out, code=1))
+        self.store.db.execute("UPDATE cycles SET state = 'active'")
+        self.assertIn("повреждён", self.run_cli("export", task_id, "--out", self.out, code=1))
+        self.assertFalse(self.out.exists())
+
+    def test_interrupted_export_is_not_a_snapshot(self):
+        task_id = self.approved({"a.txt": "1"})
+        real = files.write
+
+        def broken(root, path, content):
+            if path == snapshot.INDEX:
+                raise OSError("диск заполнен")
+            real(root, path, content)
+        with mock.patch.object(files, "write", broken):
+            self.run_cli("export", task_id, "--out", self.out, code=1)
+        self.assertIn("не снимок", self.load(code=1))
+
+    def test_damaged_snapshot_is_refused_completely(self):
+        first = self.two_rounds()
+        self.run_cli("export", first, "--out", self.out)
+        path = self.out / snapshot.INDEX
+        good = path.read_text(encoding="utf-8")
+
+        def change(edit):
+            index = json.loads(good)
+            edit(index)
+            path.write_text(json.dumps(index), encoding="utf-8")
+        edits = {
+            "формат": lambda i: i.update(format="x"),
+            "версия": lambda i: i.update(version=2),
+            "нет поля": lambda i: i["tasks"][0].pop("title"),
+            "тип": lambda i: i["tasks"][0].update(attempt="1"),
+            "попытка": lambda i: i["tasks"][0].update(attempt=10 ** 30),
+            "роль": lambda i: i["tasks"][0].update(role="grok"),
+            "нет задач": lambda i: i.update(tasks=[]),
+            "порядок": lambda i: i["tasks"].reverse(),
+            "номера": lambda i: i["tasks"][1].update(id=i["tasks"][0]["id"]),
+            "чужое событие": lambda i: i["events"][0].update(task_id=999),
+            "детали": lambda i: i["events"][0].update(details=[]),
+            "состояние": lambda i: i["cycle"].update(state="active"),
+            "вердикт": lambda i: i["tasks"][2].update(review_verdict=None),
+            "выход из папки": lambda i: i["tasks"][0]["files"][0].update(path="../../../../source/x.bin"),
+            "полный путь": lambda i: i["tasks"][0]["files"][0].update(path=str(self.source / "x.bin")),
+            "нет файла": lambda i: i["tasks"][0]["files"][0].update(path="нет"),
+            "повтор": lambda i: i["tasks"][0]["files"].append(i["tasks"][0]["files"][0]),
+        }
+        with Store(self.other_db, create=True):
+            pass
+        for name, edit in edits.items():
+            with self.subTest(name):
+                change(edit)
+                self.load(code=1)
+        for text in ("", "[]", "{", "[" * 100000):
+            with self.subTest(text[:3]):
+                path.write_text(text, encoding="utf-8")
+                self.load(code=1)
+        path.write_text(good, encoding="utf-8")
+        for name in ("description.md", "result.md", "files/x.bin"):
+            with self.subTest(name):
+                target = self.out / "tasks" / str(first) / name
+                data = target.read_bytes()
+                target.write_bytes(data + b"!")
+                self.assertIn("изменён после выгрузки", self.load(code=1))
+                target.unlink()
+                self.assertIn("неполный", self.load(code=1))
+                target.write_bytes(data)
+        store = self.other()
+        for table in ("cycles", "tasks", "events", "task_files"):
+            self.assertEqual(store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+        self.load("--project", self.root / "нет", code=1)
+        self.load()
+
+    def test_bad_snapshot_does_not_create_database(self):
+        self.out.mkdir()
+        self.load(code=1)
+        self.assertFalse(self.other_db.exists())
+
+    def edited(self):
+        """Снимок одобренной задачи 1 с файлами a и b; возвращает функцию, которая правит оглавление заново."""
+        self.run_cli("export", self.approved({"a": "1", "b": "2"}) + 1, "--out", self.out)
+        path = self.out / snapshot.INDEX
+        good = path.read_text(encoding="utf-8")
+
+        def edit(change):
+            index = json.loads(good)
+            change(index)
+            path.write_text(json.dumps(index), encoding="utf-8")
+        return edit
+
+    def refused(self, *texts):
+        """Отказ не создаёт базу, а в существующей не меняет ни одной строки."""
+        self.assertFalse(self.other_db.exists())
+        out = self.load(code=1)
+        self.assertFalse(self.other_db.exists())
+        before = list(self.store.db.iterdump())
+        self.load(db=self.db, code=1)
+        self.assertEqual(list(self.store.db.iterdump()), before)
+        for text in texts:
+            self.assertIn(text, out)
+
+    def test_lost_result_file_is_refused(self):
+        """H1: одобрение не переносится на неполный набор файлов."""
+        edit = self.edited()
+        edit(lambda i: i["tasks"][0]["files"].pop(1))
+        self.refused("задача 1", "b — есть в журнале завершения, но нет в списке")
+
+        def completed(index):
+            return next(event["details"] for event in index["events"] if event["to_status"] == "completed")
+        edit(lambda i: completed(i)["files"].remove("b"))
+        self.refused("задача 1", "b — есть в списке файлов результата, но нет в журнале")
+
+        def both(index):
+            index["tasks"][0]["files"].pop(1)
+            completed(index)["files"].remove("b")
+        edit(both)
+        self.refused("tasks/1/files/b", "в snapshot.json его нет")
+        for bad in (None, "ab", [1]):
+            edit(lambda i: completed(i).update(files=bad))
+            self.refused("неверный список файлов")
+        edit(lambda i: None)
+        extra = self.out / "tasks" / "1" / "files" / "лишний"
+        extra.write_text("x", encoding="utf-8")
+        self.refused("tasks/1/files/лишний")
+        extra.unlink()
+        self.load()
+
+    def test_incomplete_history_is_refused(self):
+        """M1: журнал обязан объяснять статус, попытки и вердикт каждой задачи."""
+        edit = self.edited()
+
+        def drop(condition):
+            return lambda i: i.update(events=[event for event in i["events"] if not condition(event)])
+        for name, condition, text in (
+            ("пусто", lambda e: True, "задача 1: в журнале нет её истории"),
+            ("одна задача", lambda e: e["task_id"] == 2, "задача 2: в журнале нет её истории"),
+            ("создание", lambda e: e["task_id"] == 1 and e["to_status"] == "queued", "нарушен переход"),
+            ("запуск", lambda e: e["task_id"] == 1 and e["to_status"] == "running", "нарушен переход"),
+            ("завершение", lambda e: e["task_id"] == 1 and e["to_status"] == "completed", "последний статус в журнале running"),
+            ("завершение ревью", lambda e: e["task_id"] == 2 and e["to_status"] == "completed", "задача 2: последний статус"),
+            ("вердикт", lambda e: e["type"] == "verdict_received", "задача 1: вердикт не совпадает"),
+            ("итог цикла", lambda e: e["type"] == "cycle", "состояние цикла не совпадает с журналом"),
+        ):
+            with self.subTest(name):
+                edit(drop(condition))
+                self.refused(text)
+        for name, change, text in (
+            ("попытки", lambda i: i["tasks"][0].update(attempt=2), "число попыток"),
+            ("порядок", lambda i: i["events"].reverse(), "нарушен переход"),
+            ("другой вердикт", lambda i: [t.update(review_verdict="APPROVED WITH NOTES") for t in i["tasks"]], "вердикт"),
+        ):
+            with self.subTest(name):
+                edit(change)
+                self.refused(text)
+        edit(lambda i: None)
+        self.load()
+
+    def test_paused_reason_matches_history(self):
+        task_id = self.running()
+        self.atm.pause(task_id, "CONFIRMED_EXHAUSTED")
+        self.run_cli("export", task_id, "--out", self.out)
+        path = self.out / snapshot.INDEX
+        index = json.loads(path.read_text(encoding="utf-8"))
+        index["tasks"][0]["pause_reason"] = "OWNER"
+        path.write_text(json.dumps(index), encoding="utf-8")
+        self.refused("причина паузы не совпадает с журналом")
+
+    def test_wrong_values_are_refused_before_database_is_created(self):
+        """L1: перечисления и прочие ограничения базы проверяются до её открытия."""
+        edit = self.edited()
+        for field in ("role", "status", "pause_reason", "review_verdict", "kind"):
+            with self.subTest(field):
+                edit(lambda i: i["tasks"][0].update({field: "invalid"}))
+                self.refused(field)
+        for name, change in {
+            "роль ревью": lambda i: i["tasks"][1].update(role="claude"),
+            "нет роли": lambda i: i["tasks"][0].update(role=None),
+            "пауза": lambda i: i["tasks"][0].update(pause_reason="OWNER"),
+            "нет ответа": lambda i: i["tasks"][0].update(result_sha256=None),
+            "состояние цикла": lambda i: i["cycle"].update(state="invalid"),
+            "название": lambda i: i["tasks"][0].update(title=" "),
+            "не UTF-8": lambda i: i["tasks"][0].update(title="\ud800"),
+        }.items():
+            with self.subTest(name):
+                edit(change)
+                self.refused("повреждён")
+        edit(lambda i: None)
+        self.load("--project", self.root / "нет", code=1)
+        self.assertFalse(self.other_db.exists())
+
+    def test_size_limit_is_the_same_for_export_and_import(self):
+        """M2: что выгрузилось, то и загрузится; слишком большое отклоняется до создания папки."""
+        limit = 5000
+        (self.source / "f").write_bytes(b"f" * limit)
+        with mock.patch.object(files, "MAX_FILE_BYTES", limit):
+            for extra, code in ((0, 0), (1, 1)):
+                for part in ("description", "result"):
+                    with self.subTest(part=part, extra=extra):
+                        self.quotas()
+                        # Кириллица: предел считается в байтах, а не в знаках.
+                        text = "я" * (limit // 2) + "a" * extra
+                        task_id = self.atm.create("Большая", text if part == "description" else "", "claude")
+                        self.atm.dispatch(task_id)
+                        self.result(task_id, text if part == "result" else "р", self.source, ["f"])
+                        self.out = self.root / f"{part}{extra}"
+                        out = self.run_cli("export", task_id, "--out", self.out, code=code)
+                        self.assertEqual(self.out.exists(), not code)
+                        if code:
+                            self.assertIn(f"{part}.md займёт {limit + 1} байт", out)
+                        else:
+                            self.load()
+
+    def test_size_limit_of_index(self):
+        task_id = self.approved({"a": "1"})
+        snapshot.export(self.store, task_id, self.root / "проба")
+        size = (self.root / "проба" / snapshot.INDEX).stat().st_size
+        with mock.patch.object(files, "MAX_FILE_BYTES", size - 1):
+            self.assertIn(f"{snapshot.INDEX} займёт {size} байт", self.run_cli("export", task_id, "--out", self.out, code=1))
+            self.assertFalse(self.out.exists())
+        with mock.patch.object(files, "MAX_FILE_BYTES", size):
+            self.run_cli("export", task_id, "--out", self.out)
+            self.load()
+
+    def test_export_reads_the_folder_back(self):
+        """Успех сообщается, только если записанную папку можно загрузить."""
+        task_id = self.approved({"a": "1"})
+        real = files.write
+
+        def broken(root, path, content):
+            real(root, path, content[:-1] if path.endswith("files/a") else content)
+        with mock.patch.object(files, "write", broken):
+            self.assertIn("не прошёл проверку", self.run_cli("export", task_id, "--out", self.out, code=1))
+        self.assertIn("не снимок", self.load(code=1))
 
 
 class Doctor(CliCase):

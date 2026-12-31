@@ -57,6 +57,15 @@ def folder(text):
     return path
 
 
+def new_folder(text):
+    """Новая или пустая папка для выгрузки."""
+    root = Path(text).resolve()
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        raise AtmError(f"{root} уже существует и не пуста. Укажите новую папку.")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def locate(root, path):
     """Полный путь; отказ, если по дороге есть ссылка или вместо файла что-то другое."""
     target = root

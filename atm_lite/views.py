@@ -6,7 +6,7 @@ import re
 import shlex
 import sqlite3
 
-from . import files
+from . import backup, checks, files
 from .briefs import attempt_id
 from .store import MAX_ROUNDS, QUOTA_STATES, ROLES, closed_by_owner
 
@@ -369,8 +369,33 @@ def _check_database(store):
 
 
 def _check_unfinished(store):
-    lines = [f"  {line}" for line in _unfinished(store)]
+    lines = []
+    for row in files.unfinished(store):
+        name = f"запись {row['id']} задачи {row['task_id']} в {row['project']}"
+        lines.append((f"  откат прерван, начат {row['rollback_started_at']}: {name}" if row["rollback_started_at"] else
+                      f"  apply прерван, начат {row['created_at']}: {name}")
+                     + f". Выполните rollback {row['task_id']}")
+        if not os.path.isdir(row["project"]):
+            lines.append("    папки проекта сейчас нет: верните её на место, иначе rollback откажет")
     return lines or ["  нет"], bool(lines)
+
+
+def _check_cycles(store):
+    found = [f"  {text}" for text in checks.cycles(store)]
+    return found or ["  расхождений нет"], bool(found)
+
+
+def _check_files(store):
+    found = [f"  {text}" for text in checks.files_and_applies(store)]
+    return found or ["  расхождений нет"], bool(found)
+
+
+def _check_backups(store):
+    found = backup.existing(store.path)
+    lines = [f"  {len(found)}, последняя: {found[-1]}" if found else "  нет"]
+    if not backup.enabled():
+        lines.append(f"  новые не создаются: задана переменная {backup.SWITCH}")
+    return lines, False
 
 
 def _check_quotas(store):
@@ -399,14 +424,22 @@ def doctor(store):
     lines, failed = [], False
     for title, check in (
         (f"База: {store.path}", _check_database),
+        ("Задачи, циклы и журнал:", _check_cycles),
+        ("Файлы результата и записи в проект:", _check_files),
         ("Незавершённые apply и rollback:", _check_unfinished),
         ("Квоты:", _check_quotas),
         ("Ждут решения владельца (needs_owner_decision):", _check_decisions),
+        ("Резервные копии базы:", _check_backups),
     ):
         try:
+            # Одно состояние на раздел: команда в соседнем окне не должна выглядеть расхождением.
+            store.db.execute("BEGIN")
             found, bad = check(store)
-        except sqlite3.Error as error:
+        except Exception as error:  # в повреждённой базе значение может быть любым, а отчёт нужен целиком
             found, bad = [f"  НЕ УДАЛОСЬ ПРОЧИТАТЬ: {error}. Сохраните копию файла базы и не удаляйте его."], True
+        finally:
+            if store.db.in_transaction:
+                store.db.execute("ROLLBACK")
         lines += [title, *found]
         failed = failed or bad
     return lines + ["Итог: " + ("нужно вмешательство, см. выше." if failed else "неисправностей нет.")], failed

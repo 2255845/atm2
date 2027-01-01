@@ -8,6 +8,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from .backup import existing as backups
 from .store import AtmError, now
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -174,7 +175,7 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
                     f"В этом проекте не завершена запись или откат. Сначала выполните: rollback {row['task_id']}."
                 )
 
-        protected = [f"{store.path}{suffix}" for suffix in ("", "-journal", "-wal", "-shm")]
+        protected = [f"{store.path}{suffix}" for suffix in ("", "-journal", "-wal", "-shm")] + backups(store.path)
         before, new_dirs = {}, []
         for path in chosen:
             target = locate(root, path)
@@ -186,6 +187,7 @@ def apply(store, task_id, paths=None, project=None, owner_decision=None):
                 if parent not in new_dirs:
                     new_dirs.append(parent)
                 parent = parent.rpartition("/")[0]
+        store.backup()
         # Точка отката фиксируется в базе до первой записи в проект.
         apply_id = store.db.execute(
             "INSERT INTO applies (task_id, project, state, owner_decision, created_dirs, created_at)"
@@ -258,12 +260,12 @@ def rollback(store, task_id):
                 f"Сначала выполните: rollback {other['task_id']}."
             )
     try:
-        return row["id"], Path(row["project"]), _undo(store, row["id"])
+        return row["id"], Path(row["project"]), _undo(store, row["id"], backup=True)
     except OSError as error:
         raise AtmError(f"Откат не завершён: {error}. Устраните причину и повторите: rollback {task_id}.") from error
 
 
-def _undo(store, apply_id):
+def _undo(store, apply_id, backup=False):
     record = store.db.execute("SELECT * FROM applies WHERE id = ?", (apply_id,)).fetchone()
     files = store.db.execute("SELECT * FROM apply_files WHERE apply_id = ? ORDER BY path", (apply_id,)).fetchall()
     root = folder(record["project"])
@@ -281,8 +283,10 @@ def _undo(store, apply_id):
             "Чтобы откатить, сохраните свои правки отдельно, верните этим файлам содержимое, записанное apply, "
             "и повторите команду."
         )
-    if record["rollback_started_at"] is None:
-        with store.transaction():
+    with store.transaction():
+        if backup:
+            store.backup()
+        if record["rollback_started_at"] is None:
             store.db.execute("UPDATE applies SET rollback_started_at = ? WHERE id = ?", (now(), apply_id))
             store.add_event(record["task_id"], "rollback_started", apply_id=apply_id)
     for row in files:

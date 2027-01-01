@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from atm_lite import files, snapshot, views
+from atm_lite import backup, files, snapshot, views
 from atm_lite.briefs import attempt_from_answer
 from atm_lite.cli import main
 from atm_lite.orchestrator import Orchestrator, attempt_id
@@ -1555,6 +1555,278 @@ class Doctor(CliCase):
         data[4096:] = b"\xff" * (len(data) - 4096)
         self.db.write_bytes(data)
         self.run_cli("doctor", code=1)
+
+    def damaged(self, sql, *args):
+        """Отчёт doctor после порчи, которую штатные команды сделать не могут. Портится копия."""
+        copy = self.root / "damaged.db"
+        with contextlib.closing(sqlite3.connect(copy)) as db:
+            self.store.db.backup(db)
+            db.execute("PRAGMA ignore_check_constraints = ON")
+            for name in ("tasks_transition", "events_no_update", "events_no_delete"):
+                db.execute(f"DROP TRIGGER {name}")
+            self.assertGreater(db.execute(sql, args).rowcount, 0, sql)
+            db.commit()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["--db", str(copy), "doctor"])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("Итог: нужно вмешательство", out.getvalue())
+        return out.getvalue()
+
+    def test_status_and_journal_mismatch(self):
+        task_id = self.approved({"a.txt": "1"})
+        running = self.running()
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        for sql, text in (
+            (f"UPDATE tasks SET status = 'queued' WHERE id = {running}",
+             f"задача {running}: последний статус в журнале running, а у задачи queued"),
+            (f"DELETE FROM events WHERE task_id = {running}", f"задача {running}: в журнале нет её истории"),
+            (f"DELETE FROM events WHERE task_id = {task_id} AND to_status = 'running'",
+             f"задача {task_id}: в журнале пропущен или нарушен переход (running -> completed после queued)"),
+            (f"UPDATE tasks SET attempt = 5 WHERE id = {running}", "число попыток не совпадает"),
+            (f"UPDATE tasks SET role = 'codex' WHERE id = {running}", "роль codex, а в журнале claude"),
+            (f"UPDATE tasks SET review_verdict = 'REJECTED' WHERE id = {task_id}", "вердикт не совпадает с журналом"),
+            ("UPDATE cycles SET state = 'active' WHERE id = 1", "состояние цикла не совпадает с журналом"),
+            ("UPDATE cycles SET state = 'finished' WHERE id = 2",
+             "цикл 2: состояние цикла не соответствует его последней задаче"),
+        ):
+            with self.subTest(sql=sql):
+                self.assertIn(text, self.damaged(sql))
+
+    def test_all_problems_are_listed(self):
+        first, second = self.running(), self.running()
+        out = self.damaged("UPDATE tasks SET status = 'queued', attempt = 7")
+        for task_id in (first, second):
+            self.assertIn(f"задача {task_id}: последний статус", out)
+            self.assertIn(f"задача {task_id}: число попыток", out)
+
+    def test_missing_fields(self):
+        task_id = self.approved({"a.txt": "1"})
+        for sql, text in (
+            (f"UPDATE tasks SET title = ' ' WHERE id = {task_id}", f"задача {task_id}: пустое название"),
+            (f"UPDATE tasks SET title = x'00' WHERE id = {task_id}", "поле title не заполнено"),
+            (f"UPDATE tasks SET result = NULL WHERE id = {task_id}", "статус completed, а ответа агента нет"),
+            (f"UPDATE tasks SET result = '' WHERE id = {task_id}", "статус completed, а ответа агента нет"),
+            ("UPDATE tasks SET updated_at = ''", "в поле updated_at нет правильной даты"),
+            ("UPDATE events SET details = '{' WHERE id = 1", "событие 1 задачи 1: подробности не читаются"),
+            ("UPDATE events SET details = '[]' WHERE id = 1", "событие 1 задачи 1: подробности не читаются"),
+        ):
+            with self.subTest(sql=sql):
+                out = self.damaged(sql)
+                self.assertIn(text, out)
+                self.assertNotIn("НЕ УДАЛОСЬ", out)
+
+    def test_result_files_and_applies(self):
+        task_id = self.approved({"src/a.txt": "1", "b.txt": "2"})
+        files.apply(self.store, task_id)
+        files.rollback(self.store, task_id)
+        files.apply(self.store, task_id)
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        for sql, text in (
+            ("UPDATE task_files SET content = x'00' WHERE path = 'b.txt'",
+             f"задача {task_id}, файл результата b.txt: содержимое повреждено"),
+            ("DELETE FROM task_files WHERE path = 'b.txt'", "b.txt — есть в журнале завершения, но нет в списке"),
+            ("DELETE FROM task_files WHERE path = 'b.txt'", "запись 2, файл b.txt: такого файла нет в результате"),
+            ("UPDATE task_files SET path = '../b.txt' WHERE path = 'b.txt'", "Недопустимый путь файла"),
+            ("UPDATE apply_files SET after = x'00' WHERE apply_id = 2 AND path = 'b.txt'",
+             "запись 2, файл b.txt: содержимое отличается"),
+            ("DELETE FROM apply_files WHERE apply_id = 2", f"запись 2 задачи {task_id}: точка отката пуста"),
+            ("DELETE FROM apply_files WHERE apply_id = 2 AND path = 'b.txt'", "список файлов не совпадает с журналом"),
+            ("UPDATE applies SET created_dirs = 'x' WHERE id = 2", "список созданных папок не читается"),
+            ("UPDATE applies SET state = 'rolled_back' WHERE id = 2", "состояние rolled_back, а по журналу applied"),
+            ("UPDATE applies SET state = 'applied' WHERE id = 1", "состояние applied, а по журналу rolled_back"),
+            ("UPDATE applies SET rollback_started_at = NULL WHERE id = 1", "отметка о начале отката не совпадает"),
+            ("DELETE FROM applies WHERE id = 2", f"запись 2 задачи {task_id}: есть в журнале, но её точка отката потеряна"),
+            ("DELETE FROM events WHERE type = 'apply_prepared'", "в журнале нет её начала"),
+        ):
+            with self.subTest(sql=sql, text=text):
+                self.assertIn(text, self.damaged(sql))
+
+    def test_unfinished_apply_and_rollback_differ(self):
+        task_id = self.approved({"a.txt": "1"})
+        for step, text in ((files.apply, "apply прерван"), (files.rollback, "откат прерван")):
+            if step is files.rollback:
+                files.rollback(self.store, task_id)
+                files.apply(self.store, task_id)
+            with self.subTest(text=text):
+                with mock.patch.object(Path, "unlink", side_effect=KeyboardInterrupt) if step is files.rollback else \
+                        mock.patch.object(files, "write", side_effect=KeyboardInterrupt):
+                    with mock.patch.object(Store, "backup"), self.assertRaises(KeyboardInterrupt):
+                        step(self.store, task_id)
+                out = self.run_cli("doctor", code=1)
+                self.assertIn(text, out)
+                self.assertIn(f"rollback {task_id}", out)
+        self.project.rename(self.root / "moved")
+        self.assertIn("папки проекта сейчас нет", self.run_cli("doctor", code=1))
+
+    def test_stale_owner_decision(self):
+        rejected = self.approved({"a.txt": "1"}, "REJECTED")
+        failed = self.running()
+        self.result(failed, "сбой", failed=True)
+        fixing = self.approved({"a.txt": "1"}, "CHANGES REQUIRED")
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        cycle = "UPDATE cycles SET reason = ? WHERE id = ?"
+        self.assertIn("цикл 1: ждёт решения владельца, но причина не указана", self.damaged(cycle, " ", 1))
+        self.assertIn(f"записано «задача 99 не выполнена», а по данным задач «задача {failed} не выполнена»",
+                      self.damaged(cycle, "задача 99 не выполнена", 2))
+        out = self.damaged("UPDATE cycles SET state = 'needs_owner_decision', reason = 'спор' WHERE id = 3")
+        self.assertIn(f"цикл 3: ждёт решения владельца («спор»), но последняя задача {fixing + 2} его не требует", out)
+        self.atm.close(rejected, "хватит")
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        self.assertIn("не совпадает с журналом: «закрыт владельцем: хватит»",
+                      self.damaged(cycle, "закрыт владельцем: другое", 1))
+
+    def test_imported_cycles_are_healthy(self):
+        """Номера задач и записей в перенесённом журнале относятся к исходной базе."""
+        written = self.approved({"a.txt": "1"})
+        files.apply(self.store, written)
+        failed = self.running()
+        self.result(failed, "сбой", failed=True)
+        for number in (failed, written, written):
+            out = self.root / f"out{len(list(self.root.iterdir()))}"
+            self.run_cli("export", number, "--out", out)
+            self.run_cli("import", "--from", out, "--project", self.project)
+        files.rollback(self.store, written)
+        files.apply(self.store, self.store.tasks()[-2]["id"])
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+
+    def test_read_only_and_survives_any_value(self):
+        self.approved({"a.txt": "1"})
+        before = self.db.read_bytes()
+        self.run_cli("doctor")
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertIn("НЕ УДАЛОСЬ ПРОЧИТАТЬ", self.damaged("UPDATE task_files SET path = x'00'"))
+
+
+class Backup(CliCase):
+    def copies(self):
+        return backup.existing(self.db)
+
+    def dump(self, path):
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            return list(db.iterdump())
+
+    def test_copy_before_every_irreversible_command(self):
+        rejected = self.approved({"a.txt": "1"}, "REJECTED")
+        out = self.root / "out"
+        self.run_cli("export", rejected, "--out", out)
+        self.run_cli("create", "a", "--role", "claude")
+        waiting = self.store.tasks()[-1]["id"]
+        self.run_cli("create", "b", "--role", "claude")
+        self.run_cli("dispatch", waiting + 1)
+        for args in (
+            ("apply", rejected, "--all", "--owner-decision", "да"),
+            ("rollback", rejected),
+            ("close", rejected, "--reason", "хватит"),
+            ("import", "--from", out),
+            ("cancel", waiting),
+            ("result", waiting + 1, "--attempt", f"{waiting + 1}.1", "--text", "готово"),
+        ):
+            with self.subTest(command=args[0]):
+                old, before = self.copies(), self.dump(self.db)
+                self.run_cli(*args)
+                new = [path for path in self.copies() if path not in old]
+                self.assertEqual(len(new), 1)
+                self.assertEqual(self.dump(new[0]), before)  # состояние прямо перед командой
+                self.assertNotEqual(self.dump(self.db), before)
+        review = self.store.tasks()[-1]["id"]
+        self.run_cli("dispatch", review)
+        before = self.dump(self.db)
+        self.run_cli("review", review, "--attempt", f"{review}.1", "--verdict", "APPROVED", "--text", "да")
+        self.assertEqual(self.dump(self.copies()[-1]), before)
+        self.assertEqual([path.name for path in self.root.glob("*.bak-tmp*")], [])
+
+    def test_no_copy_for_reading_and_refusals(self):
+        task_id = self.approved({"a.txt": "1"})
+        before = self.copies()
+        for args in (("list",), ("list", "--json"), ("status", task_id), ("status", task_id, "--json"),
+                     ("status", task_id, "--brief"), ("history", task_id), ("doctor",), ("quota",),
+                     ("export", task_id, "--out", self.root / "out")):
+            self.run_cli(*args)
+        for args in (("close", task_id, "--reason", "x"), ("rollback", task_id), ("cancel", task_id),
+                     ("apply", task_id, "--file", "нет.txt"), ("import", "--from", self.project),
+                     ("result", task_id, "--attempt", "1.1", "--text", "x"),
+                     ("review", task_id, "--attempt", "2.1", "--verdict", "APPROVED", "--text", "x")):
+            self.run_cli(*args, code=1)
+        self.assertEqual(self.copies(), before)
+        files.apply(self.store, task_id)
+        (self.project / "a.txt").write_text("правка", encoding="utf-8")
+        before = self.copies()
+        self.run_cli("rollback", task_id, code=1)
+        self.assertEqual(self.copies(), before)
+
+    def test_old_copies_are_removed_and_foreign_kept(self):
+        mine = [self.root / name for name in ("atm.db.bak", "atm.db.20200101-000000.bak", "other.db.20200101-000000-000000.bak")]
+        for path in mine:
+            path.write_bytes(b"x")
+        future = self.root / "atm.db.29990101-000000-000000.bak"  # часы переводили назад
+        future.write_bytes(b"x")
+        for _ in range(backup.KEEP + 2):
+            self.atm.cancel(self.atm.create("a"))
+            newest = self.dump(self.copies()[-2])
+        self.assertEqual(len(self.copies()), backup.KEEP)
+        self.assertIn(future, self.copies())
+        self.assertIn("queued", "".join(newest))
+        self.assertTrue(all(path.exists() for path in mine))
+
+    def test_restore_by_copying(self):
+        task_id = self.approved({"a.txt": "1"}, "REJECTED")
+        self.run_cli("close", task_id, "--reason", "ошибка")
+        self.assertEqual(self.cycle(task_id)["state"], "finished")
+        self.store.close()
+        shutil.copyfile(self.copies()[-1], self.db)
+        self.assertIn("неисправностей нет", self.run_cli("doctor"))
+        self.assertIn("нужно решение", self.run_cli("status", task_id))
+        self.run_cli("close", task_id, "--reason", "теперь верно")
+
+    def test_doctor_and_lost_database_name_the_copy(self):
+        task_id = self.atm.create("a")
+        self.assertIn("Резервные копии базы:\n  нет\n", self.run_cli("doctor"))
+        self.atm.cancel(task_id)
+        last = str(self.copies()[-1])
+        self.assertIn(f"  1, последняя: {last}", self.run_cli("doctor"))
+        self.store.close()
+        self.db.write_bytes(b"x" * 5000)
+        self.assertIn(last, self.run_cli("doctor", code=1))
+        self.db.unlink()
+        self.assertIn(last, self.run_cli("list", code=1))
+
+    def test_failed_copy_stops_the_command(self):
+        task_id = self.approved({"a.txt": "1"})
+        before, copies = self.dump(self.db), self.copies()
+        with mock.patch.object(backup.os, "replace", side_effect=OSError("диск полон")):
+            self.assertIn("Не удалось сделать резервную копию базы: диск полон",
+                          self.run_cli("apply", task_id, "--all", code=1))
+        self.assertEqual((self.dump(self.db), self.copies(), self.tree()), (before, copies, {}))
+        self.assertEqual(list(self.root.glob("*.bak-tmp*")), [])
+
+    def test_damaged_database_does_not_push_out_good_copies(self):
+        for _ in range(backup.KEEP):
+            self.atm.cancel(self.atm.create("a" * 3000))
+        task_id, copies = self.atm.create("b"), self.copies()
+        page = self.store.db.execute("SELECT rootpage FROM sqlite_master WHERE name = 'events'").fetchone()[0]
+        size = self.store.db.execute("PRAGMA page_size").fetchone()[0]
+        self.store.close()
+        data = bytearray(self.db.read_bytes())
+        data[(page - 1) * size:page * size] = b"\xff" * size
+        self.db.write_bytes(data)
+        self.assertIn("резервную копию", self.run_cli("cancel", task_id, code=1))
+        self.assertEqual(self.copies(), copies)
+
+    def test_switch(self):
+        task_id = self.atm.create("a")
+        with mock.patch.dict(os.environ, {backup.SWITCH: "1"}):
+            self.run_cli("cancel", task_id)
+            self.assertIn(f"задана переменная {backup.SWITCH}", self.run_cli("doctor"))
+        self.assertEqual(self.copies(), [])
+
+    def test_large_answer_does_not_block_the_copy(self):
+        """Большой текст выходит за кэш SQLite и блокирует базу: копия обязана быть сделана раньше."""
+        task_id = self.running()
+        review_id = self.result(task_id, "x" * 5_000_000)
+        self.atm.dispatch(review_id)
+        self.review(review_id, "APPROVED", "y" * 5_000_000)
+        self.assertEqual(len(self.copies()), 2)
 
 
 if __name__ == "__main__":

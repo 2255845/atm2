@@ -4,7 +4,8 @@ from . import briefs
 from . import files as project_files
 from .briefs import attempt_id
 from .store import (
-    CLOSED_BY_OWNER, MAX_ROUNDS, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, UsageError, closed_by_owner, now,
+    CLOSED_BY_OWNER, PAUSE_REASONS, QUOTA_STATES, ROLES, VERDICTS, AtmError, UsageError, closed_by_owner,
+    decision_reason, now,
 )
 
 
@@ -117,14 +118,10 @@ class Orchestrator:
         with self.store.transaction():
             task = self.store.task(task_id)
             self._check_attempt(task, attempt)
-            if failed:
-                self.store.change_status(task, "failed", result=text, attempt=attempt)
-                self.store.set_cycle(task, "needs_owner_decision", f"задача {task_id} не выполнена")
-                return None
-            if task["kind"] == "review":
+            if not failed and task["kind"] == "review":
                 raise AtmError(f"Это ревью. Запишите вердикт командой: review {task_id} --verdict ...")
-            self.store.change_status(task, "completed", result=text, files=paths, attempt=attempt)
-            if task["cycle_count"] > 1 and not allow_missing:
+            self.store.check_transition(task, "failed" if failed else "completed")
+            if not failed and task["cycle_count"] > 1 and not allow_missing:
                 previous = self._step(task["cycle_id"], "work", task["cycle_count"] - 1)
                 missing = [row["path"] for row in self.store.files(previous["id"]) if row["path"] not in contents]
                 if missing:
@@ -132,6 +129,13 @@ class Orchestrator:
                         "Результат круга должен содержать полный набор файлов. Не указаны файлы прошлого круга: "
                         f"{', '.join(missing)}. Если они больше не нужны, добавьте --allow-missing."
                     )
+            self.store.backup()
+            if failed:
+                self.store.change_status(task, "failed", result=text, attempt=attempt)
+                self.store.set_cycle(task, "needs_owner_decision",
+                                     decision_reason(task_id, "failed", None, task["cycle_count"]))
+                return None
+            self.store.change_status(task, "completed", result=text, files=paths, attempt=attempt)
             self.store.db.executemany(
                 "INSERT INTO task_files (task_id, path, content, sha256) VALUES (?, ?, ?, ?)",
                 [(task_id, path, data, project_files.sha256(data)) for path, data in contents.items()],
@@ -156,6 +160,8 @@ class Orchestrator:
                 if task is None:
                     raise AtmError(f"Для задачи {task_id} ревью ещё не создано: сначала нужен её результат.")
             self._check_attempt(task, attempt)
+            self.store.check_transition(task, "completed")
+            self.store.backup()
             self.store.change_status(task, "completed", result=text, verdict=verdict, attempt=attempt)
             work = self._step(task["cycle_id"], "work", task["cycle_count"])
             self.store.db.execute(
@@ -163,14 +169,11 @@ class Orchestrator:
                 (verdict, now(), task["id"], work["id"]),
             )
             self.store.add_event(work["id"], "verdict_received", verdict=verdict, review_task=task["id"])
+            reason = decision_reason(task["id"], "completed", verdict, task["cycle_count"])
             if verdict.startswith("APPROVED"):
                 self.store.set_cycle(task, "approved")
-            elif verdict == "REJECTED":
-                self.store.set_cycle(task, "needs_owner_decision", "работа отклонена ревью")
-            elif task["cycle_count"] >= MAX_ROUNDS:
-                self.store.set_cycle(
-                    task, "needs_owner_decision", f"исчерпан лимит: {MAX_ROUNDS} задания Claude и {MAX_ROUNDS} ревью"
-                )
+            elif reason:
+                self.store.set_cycle(task, "needs_owner_decision", reason)
             else:
                 return self.store.add_task(
                     task["cycle_id"], "work", task["title"], task["description"], "claude", task["cycle_count"] + 1
@@ -189,6 +192,8 @@ class Orchestrator:
     def cancel(self, task_id):
         with self.store.transaction():
             task = self.store.task(task_id)
+            self.store.check_transition(task, "cancelled")
+            self.store.backup()
             self.store.change_status(task, "cancelled")
             self.store.set_cycle(task, "cancelled", f"отменена задача {task_id}")
 
@@ -211,6 +216,7 @@ class Orchestrator:
                 if row["task_id"] in numbers:
                     raise AtmError(f"В этом цикле не завершена запись или откат. Сначала выполните: "
                                    f"rollback {row['task_id']}.")
+            self.store.backup()
             self.store.set_cycle(task, "finished", CLOSED_BY_OWNER + reason, event="closed",
                                  decision_was_needed=cycle["reason"])
 

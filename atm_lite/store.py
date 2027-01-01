@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import backup
+
 
 class AtmError(Exception):
     """Отказ с понятным пользователю объяснением."""
@@ -141,6 +143,17 @@ def closed_by_owner(cycle):
     return cycle["state"] == "finished" and cycle["reason"].startswith(CLOSED_BY_OWNER)
 
 
+def decision_reason(number, status, verdict, cycle_count):
+    """Почему после такой последней задачи цикл ждёт решения владельца; None, если решать нечего."""
+    if status == "failed":
+        return f"задача {number} не выполнена"
+    if verdict == "REJECTED":
+        return "работа отклонена ревью"
+    if verdict == "CHANGES REQUIRED" and cycle_count >= MAX_ROUNDS:
+        return f"исчерпан лимит: {MAX_ROUNDS} задания Claude и {MAX_ROUNDS} ревью"
+    return None
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -149,7 +162,8 @@ class Store:
     def __init__(self, path, create=False):
         self.path = Path(path).resolve()
         if not create and not self.path.exists():
-            raise AtmError(f"База {self.path} не найдена. Она создаётся командой create или quota.")
+            raise AtmError(f"База {self.path} не найдена. Она создаётся командой create или quota."
+                           + backup.hint(self.path))
         if not self.path.parent.is_dir():
             raise AtmError(f"Папка {self.path.parent} не существует.")
         self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -159,7 +173,9 @@ class Store:
             self._open_schema()
         except sqlite3.DatabaseError as error:
             self.db.close()
-            raise AtmError(f"Не удалось открыть базу {self.path}: {error}") from error
+            locked = isinstance(error, sqlite3.OperationalError) and "locked" in str(error)
+            raise AtmError(f"Не удалось открыть базу {self.path}: {error}"
+                           + ("" if locked else "." + backup.hint(self.path))) from error
         except BaseException:
             self.db.close()
             raise
@@ -233,6 +249,18 @@ class Store:
 
     # --- запись, только внутри transaction() ---
 
+    def backup(self):
+        """Резервная копия базы перед необратимым шагом.
+
+        Вызывается внутри transaction() после всех проверок и до первого изменения: отказ не плодит копий,
+        а между копией и изменением не вклинится другая команда.
+        """
+        try:
+            backup.create(self.path)
+        except (OSError, sqlite3.Error) as error:
+            raise AtmError(f"Не удалось сделать резервную копию базы: {error}. Команда не выполнена. Проверьте место "
+                           f"на диске и базу (doctor) или отключите копии: {backup.SWITCH}=1.") from error
+
     def add_event(self, task_id, event, before=None, after=None, **details):
         self.db.execute(
             "INSERT INTO events (task_id, at, type, from_status, to_status, details) VALUES (?, ?, ?, ?, ?, ?)",
@@ -249,12 +277,16 @@ class Store:
         self.add_event(task_id, "status", None, "queued", role=role, kind=kind, cycle_count=cycle_count)
         return task_id
 
-    def change_status(self, task, status, pause_reason=None, result=None, **details):
+    @staticmethod
+    def check_transition(task, status):
         if status not in TRANSITIONS[task["status"]]:
             allowed = ", ".join(TRANSITIONS[task["status"]]) or "нет, это конечный статус"
             raise AtmError(
                 f"Задача {task['id']}: переход {task['status']} -> {status} запрещён. Допустимо: {allowed}."
             )
+
+    def change_status(self, task, status, pause_reason=None, result=None, **details):
+        self.check_transition(task, status)
         self.db.execute(
             "UPDATE tasks SET status = ?, pause_reason = ?, result = COALESCE(?, result), updated_at = ? WHERE id = ?",
             (status, pause_reason, result, now(), task["id"]),

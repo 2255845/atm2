@@ -32,93 +32,101 @@ _CHOICES = {"kind": ("work", "review"), "role": (None, *ROLES), "status": tuple(
             "pause_reason": (None, *PAUSE_REASONS), "review_verdict": (None, *VERDICTS)}
 
 
+def problems(cycle, tasks, events):
+    """Всё, чем цикл отличается от того, что создают команды ATM-Lite. Нужен и снимку, и doctor."""
+    yield from _task_problems(tasks)
+    yield from _cycle_problems(cycle, tasks)
+    for task in tasks:
+        yield from _history_problems(task, events)
+    yield from _state_problems(cycle, events)
+
+
 def _problem(cycle, tasks, events):
-    """Чем снимок отличается от того, что создают команды ATM-Lite; None, если ничем."""
-    return (_task_problem(tasks) or _cycle_problem(cycle, tasks)
-            or next(filter(None, (_history_problem(task, events) for task in tasks)), None)
-            or _decision_problem(cycle, events))
+    """Первое расхождение или None."""
+    return next(problems(cycle, tasks, events), None)
 
 
-def _task_problem(tasks):
+def _task_problems(tasks):
     """Те же ограничения, что и в самой базе: негодное значение должно быть отклонено до её открытия."""
     for task in tasks:
         name = f"задача {task['id']}"
         for field, allowed in _CHOICES.items():
             if task[field] not in allowed:
-                return f"{name}: недопустимое значение {field}: {task[field]!r}"
+                yield f"{name}: недопустимое значение {field}: {task[field]!r}"
         if not task["title"].strip():
-            return f"{name}: пустое название"
+            yield f"{name}: пустое название"
         if (task["status"] == "paused") != (task["pause_reason"] is not None):
-            return f"{name}: причина паузы не соответствует статусу"
+            yield f"{name}: причина паузы не соответствует статусу"
         if task["status"] == "completed" and task["result_sha256"] is None:
-            return f"{name}: нет ответа у завершённой задачи"
+            yield f"{name}: нет ответа у завершённой задачи"
         if task["role"] != ("codex" if task["kind"] == "review" else "claude") and (
                 task["kind"] == "review" or len(tasks) > 1):
-            return f"{name}: роль не соответствует виду задачи"
-    return None
+            yield f"{name}: роль не соответствует виду задачи"
 
 
-def _history_problem(task, events):
+def _history_problems(task, events):
     """Журнал задачи обязан объяснять её статус, попытки, файлы и вердикт."""
     name = f"задача {task['id']}"
     events = [event for event in events if event["task_id"] == task["id"]]
     steps = [event for event in events if event["type"] == "status"]
     if not steps:
-        return f"{name}: в журнале нет её истории"
+        yield f"{name}: в журнале нет её истории"
+        return
     status = None
     for step in steps:
         allowed = TRANSITIONS[status] if status else ("queued",)
         if step["from_status"] != status or step["to_status"] not in allowed:
-            return (f"{name}: в журнале пропущен или нарушен переход "
-                    f"({step['from_status'] or '-'} -> {step['to_status'] or '-'} после {status or 'создания'})")
+            yield (f"{name}: в журнале пропущен или нарушен переход "
+                   f"({step['from_status'] or '-'} -> {step['to_status'] or '-'} после {status or 'создания'})")
+            return
         status = step["to_status"]
     if status != task["status"]:
-        return f"{name}: последний статус в журнале {status}, а у задачи {task['status']}"
+        yield f"{name}: последний статус в журнале {status}, а у задачи {task['status']}"
     details = steps[-1]["details"]
     if details.get("pause_reason") != task["pause_reason"]:
-        return f"{name}: причина паузы не совпадает с журналом"
+        yield f"{name}: причина паузы не совпадает с журналом"
     if sum(step["to_status"] == "running" for step in steps) != task["attempt"]:
-        return f"{name}: число попыток не совпадает с журналом"
+        yield f"{name}: число попыток не совпадает с журналом"
 
     logged = details.get("files", [])
     if not isinstance(logged, list) or not all(isinstance(path, str) for path in logged):
-        return f"{name}: в журнале неверный список файлов"
+        yield f"{name}: в журнале неверный список файлов"
+        return
     listed = [item["path"] for item in task["files"]]
     for paths, others, text in ((logged, listed, "есть в журнале завершения, но нет в списке файлов результата"),
                                 (listed, logged, "есть в списке файлов результата, но нет в журнале завершения")):
         extra = sorted(set(paths) - set(others))
         if extra:
-            return f"{name}: {', '.join(extra)} — {text}"
+            yield f"{name}: {', '.join(extra)} — {text}"
 
     received = [event["details"].get("verdict") for event in events if event["type"] == "verdict_received"]
     if task["kind"] == "review":
         received.append(details.get("verdict"))
     if received != ([] if task["kind"] == "work" and task["review_verdict"] is None else [task["review_verdict"]]):
-        return f"{name}: вердикт не совпадает с журналом"
-    return None
+        yield f"{name}: вердикт не совпадает с журналом"
 
 
-def _decision_problem(cycle, events):
+def _state_problems(cycle, events):
     states = [event["details"].get("state") for event in events if event["type"] in ("cycle", "closed")]
     if (states[-1] if states else "active") != cycle["state"]:
-        return "состояние цикла не совпадает с журналом"
-    return None
+        yield "состояние цикла не совпадает с журналом"
 
 
-def _cycle_problem(cycle, tasks):
+def _cycle_problems(cycle, tasks):
     order = [("review" if index % 2 else "work", index // 2 + 1) for index in range(len(tasks))]
     if not tasks or [(task["kind"], task["cycle_count"]) for task in tasks] != order:
-        return "нарушен порядок кругов"
+        yield "нарушен порядок кругов"
+        return
     if any(task["status"] != "completed" for task in tasks[:-1]):
-        return "есть незавершённая задача перед последней"
+        yield "есть незавершённая задача перед последней"
     if any(review["review_verdict"] != "CHANGES REQUIRED" for review in tasks[1:-1:2]):
-        return "после ревью, которое не требовало правок, есть ещё задачи"
+        yield "после ревью, которое не требовало правок, есть ещё задачи"
     for index in range(0, len(tasks), 2):
         work, review = tasks[index], tasks[index + 1] if index + 1 < len(tasks) else None
         if work["review_verdict"] != (review["review_verdict"] if review else None):
-            return "вердикт работы не совпадает с вердиктом её ревью"
+            yield "вердикт работы не совпадает с вердиктом её ревью"
         if review and (review["status"] == "completed") != (review["review_verdict"] is not None):
-            return "вердикт не соответствует статусу ревью"
+            yield "вердикт не соответствует статусу ревью"
     last, state = tasks[-1], cycle["state"]
     if last["status"] in ("queued", "running", "paused"):
         fits = state == "active"
@@ -130,7 +138,8 @@ def _cycle_problem(cycle, tasks):
         fits = state == "approved"
     else:
         fits = state == "needs_owner_decision" or closed_by_owner(cycle)
-    return None if fits else "состояние цикла не соответствует его последней задаче"
+    if not fits:
+        yield "состояние цикла не соответствует его последней задаче"
 
 
 def export(store, task_id, out):
@@ -275,6 +284,7 @@ def restore(store, index, project=None):
     cycle, ids = index["cycle"], {}
     try:
         with store.transaction():
+            store.backup()
             cycle_id = store.db.execute(
                 "INSERT INTO cycles (state, reason, project) VALUES (?, ?, ?)", (cycle["state"], cycle["reason"], root)
             ).lastrowid
